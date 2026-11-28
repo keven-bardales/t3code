@@ -110,6 +110,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["CLAUDE_CONFIG_DIR path", msg("CLAUDE_CONFIG_DIR path")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
+  ["Launch mode", msg("Launch mode")],
   ["Sign-in method", msg("Sign-in method")],
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
@@ -146,6 +147,10 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   [
     "Custom Claude home and config directory. Keeps .claude.json and .claude separate.",
     msg("Custom Claude home and config directory. Keeps .claude.json and .claude separate."),
+  ],
+  [
+    "Terminal runs the claude CLI you use in a terminal; chat updates per message block.",
+    msg("Terminal runs the claude CLI you use in a terminal; chat updates per message block."),
   ],
   [
     "Additional CLI arguments passed on session start.",
@@ -251,6 +256,8 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["Before the cache expires (beta)", msg("Before the cache expires (beta)")],
   ["Never", msg("Never", { $context: "option, never compact idle threads" })],
   ["Use default", msg("Use default")],
+  ["Agent SDK", msg("Agent SDK")],
+  ["Interactive terminal", msg("Interactive terminal")],
   ["Google account", msg("Google account")],
   ["Gemini API key", msg("Gemini API key")],
   ["Local command", msg("Local command")],

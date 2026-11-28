@@ -1131,6 +1131,10 @@ export const OrchestrationV2ProviderSession = Schema.Struct({
   startupPhase: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   /** Set by a session that serves several threads: the one thread whose start the phase describes. */
   startupPhaseThreadId: Schema.optionalKey(ThreadId),
+  /** The provider-owned terminal that runs this session's interactive CLI, when it has one. */
+  interactiveTerminal: Schema.optionalKey(
+    Schema.Struct({ terminalId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)) }),
+  ),
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
   lastError: Schema.NullOr(Schema.String),

@@ -17,6 +17,7 @@ import {
   OrchestrationV2FileSearchResult,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSessionJson,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
@@ -46,6 +47,97 @@ const decodeOrchestrationV2ProviderThread = Schema.decodeUnknownSync(Orchestrati
 const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
   OrchestrationV2ProviderCapabilities,
 );
+
+const legacyCapabilities = {
+  sessions: {
+    supportsMultipleProviderThreadsPerSession: false,
+    supportsModelSwitchInSession: false,
+    supportsProviderSwitchingViaHandoff: true,
+    supportsRuntimeModeSwitchInSession: false,
+    pendingRequestsSurviveRestart: false,
+  },
+  threads: {
+    canCreateEmptyThread: true,
+    canReadThreadSnapshot: false,
+    canRollbackThread: true,
+    canForkThread: false,
+    canForkFromTurn: false,
+    canForkFromSubagentThread: false,
+    exposesNativeThreadId: true,
+  },
+  turns: {
+    exposesNativeTurnId: false,
+    emitsTurnStarted: true,
+    emitsTurnCompleted: true,
+    supportsInterrupt: true,
+    supportsActiveSteering: false,
+    supportsSteeringByInterruptRestart: true,
+    supportsQueuedMessages: true,
+    terminalStatusQuality: "strong",
+  },
+  streaming: {
+    streamsAssistantText: true,
+    streamsReasoning: true,
+    streamsToolOutput: true,
+    streamsPlanText: false,
+    emitsMessageCompleted: true,
+  },
+  tools: {
+    exposesToolItemIds: true,
+    emitsToolStarted: true,
+    emitsToolCompleted: true,
+    emitsToolOutput: true,
+    supportsMcpTools: false,
+    supportsDynamicToolCallbacks: false,
+  },
+  approvals: {
+    supportsCommandApproval: true,
+    supportsFileReadApproval: true,
+    supportsFileChangeApproval: true,
+    supportsApplyPatchApproval: false,
+    approvalsHaveNativeRequestIds: false,
+    approvalCallbacksAreLiveOnly: true,
+    approvalsCanOriginateFromSubagents: false,
+  },
+  planning: {
+    emitsPlanUpdated: true,
+    emitsTodoList: true,
+    emitsProposedPlan: false,
+    supportsStructuredQuestions: true,
+    planDeltasHaveItemIds: false,
+  },
+  subagents: {
+    supportsSubagents: false,
+    exposesSubagentThreadIds: false,
+    emitsSubagentLifecycle: false,
+    canWaitForSubagents: false,
+    canCloseSubagents: false,
+    canForkSubagentThread: false,
+  },
+  context: {
+    acceptsSystemContext: false,
+    acceptsDeveloperContext: false,
+    acceptsSyntheticUserContext: true,
+    canGenerateSummaries: true,
+    canConsumeHandoffSummaries: true,
+    supportsDeltaHandoff: true,
+    supportsFullThreadHandoff: true,
+    maxRecommendedHandoffChars: null,
+  },
+  checkpointing: {
+    appCanCheckpointFilesystem: true,
+    supportsNestedCheckpointScopes: true,
+    providerCanRollbackConversation: true,
+    providerRollbackReturnsSnapshot: true,
+    providerCanReadConversationSnapshot: false,
+  },
+  identity: {
+    nativeThreadIds: "strong",
+    nativeTurnIds: "weak",
+    nativeItemIds: "weak",
+    nativeRequestIds: "weak",
+  },
+};
 
 describe("orchestration V2 contracts", () => {
   it("preserves trailing spaces in file search result paths on the wire", () => {
@@ -246,97 +338,6 @@ describe("orchestration V2 contracts", () => {
   });
 
   it("decodes persisted capability snapshots that predate runtimePolicy", () => {
-    const legacyCapabilities = {
-      sessions: {
-        supportsMultipleProviderThreadsPerSession: false,
-        supportsModelSwitchInSession: false,
-        supportsProviderSwitchingViaHandoff: true,
-        supportsRuntimeModeSwitchInSession: false,
-        pendingRequestsSurviveRestart: false,
-      },
-      threads: {
-        canCreateEmptyThread: true,
-        canReadThreadSnapshot: false,
-        canRollbackThread: true,
-        canForkThread: false,
-        canForkFromTurn: false,
-        canForkFromSubagentThread: false,
-        exposesNativeThreadId: true,
-      },
-      turns: {
-        exposesNativeTurnId: false,
-        emitsTurnStarted: true,
-        emitsTurnCompleted: true,
-        supportsInterrupt: true,
-        supportsActiveSteering: false,
-        supportsSteeringByInterruptRestart: true,
-        supportsQueuedMessages: true,
-        terminalStatusQuality: "strong",
-      },
-      streaming: {
-        streamsAssistantText: true,
-        streamsReasoning: true,
-        streamsToolOutput: true,
-        streamsPlanText: false,
-        emitsMessageCompleted: true,
-      },
-      tools: {
-        exposesToolItemIds: true,
-        emitsToolStarted: true,
-        emitsToolCompleted: true,
-        emitsToolOutput: true,
-        supportsMcpTools: false,
-        supportsDynamicToolCallbacks: false,
-      },
-      approvals: {
-        supportsCommandApproval: true,
-        supportsFileReadApproval: true,
-        supportsFileChangeApproval: true,
-        supportsApplyPatchApproval: false,
-        approvalsHaveNativeRequestIds: false,
-        approvalCallbacksAreLiveOnly: true,
-        approvalsCanOriginateFromSubagents: false,
-      },
-      planning: {
-        emitsPlanUpdated: true,
-        emitsTodoList: true,
-        emitsProposedPlan: false,
-        supportsStructuredQuestions: true,
-        planDeltasHaveItemIds: false,
-      },
-      subagents: {
-        supportsSubagents: false,
-        exposesSubagentThreadIds: false,
-        emitsSubagentLifecycle: false,
-        canWaitForSubagents: false,
-        canCloseSubagents: false,
-        canForkSubagentThread: false,
-      },
-      context: {
-        acceptsSystemContext: false,
-        acceptsDeveloperContext: false,
-        acceptsSyntheticUserContext: true,
-        canGenerateSummaries: true,
-        canConsumeHandoffSummaries: true,
-        supportsDeltaHandoff: true,
-        supportsFullThreadHandoff: true,
-        maxRecommendedHandoffChars: null,
-      },
-      checkpointing: {
-        appCanCheckpointFilesystem: true,
-        supportsNestedCheckpointScopes: true,
-        providerCanRollbackConversation: true,
-        providerRollbackReturnsSnapshot: true,
-        providerCanReadConversationSnapshot: false,
-      },
-      identity: {
-        nativeThreadIds: "strong",
-        nativeTurnIds: "weak",
-        nativeItemIds: "weak",
-        nativeRequestIds: "weak",
-      },
-    };
-
     const decoded = decodeOrchestrationV2ProviderCapabilities(legacyCapabilities);
     expect(decoded.runtimePolicy).toEqual({ enforcement: "client-boundary" });
 
@@ -345,6 +346,38 @@ describe("orchestration V2 contracts", () => {
       runtimePolicy: { enforcement: "native" },
     });
     expect(explicit.runtimePolicy).toEqual({ enforcement: "native" });
+  });
+
+  it("decodes provider sessions without an interactive terminal and round-trips one", () => {
+    const decode = Schema.decodeUnknownSync(OrchestrationV2ProviderSessionJson);
+    const encode = Schema.encodeSync(OrchestrationV2ProviderSessionJson);
+    const session = {
+      id: "provider-session-1",
+      driver: "claudeAgent",
+      providerInstanceId: "claudeAgent",
+      status: "ready",
+      cwd: "/repo",
+      model: "claude-haiku-4-5",
+      capabilities: legacyCapabilities,
+      createdAt: DateTime.formatIso(now),
+      updatedAt: DateTime.formatIso(now),
+      lastError: null,
+    };
+
+    const withoutTerminal = decode(session);
+    expect("interactiveTerminal" in withoutTerminal).toBe(false);
+    expect(Object.keys(JSON.parse(JSON.stringify(encode(withoutTerminal))))).not.toContain(
+      "interactiveTerminal",
+    );
+
+    const withTerminal = decode({
+      ...session,
+      interactiveTerminal: { terminalId: "provider-claude" },
+    });
+    expect(withTerminal).toMatchObject({ interactiveTerminal: { terminalId: "provider-claude" } });
+    const wire: unknown = JSON.parse(JSON.stringify(encode(withTerminal)));
+    expect(wire).toMatchObject({ interactiveTerminal: { terminalId: "provider-claude" } });
+    expect(decode(wire)).toEqual(withTerminal);
   });
 
   it.each(["  indented prompt\n", "\n \t\n"])(

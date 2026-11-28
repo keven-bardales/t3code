@@ -27,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ClaudeTerminalAdapterV2 from "./ClaudeTerminalAdapterV2.ts";
 import {
@@ -143,7 +144,14 @@ const openScripted = Effect.fn("openScripted")(function* (
     runtimePolicy: RUNTIME_POLICY,
   });
   let attempt = 0;
-  const startTurn = (text: string) =>
+  const startTurn = (
+    text: string,
+    overrides: {
+      readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+      readonly modelSelection?: ModelSelection;
+      readonly continuation?: boolean;
+    } = {},
+  ) =>
     Effect.gen(function* () {
       attempt += 1;
       const now = yield* DateTime.now;
@@ -158,14 +166,15 @@ const openScripted = Effect.fn("openScripted")(function* (
         rootNodeId: NodeId.make(`node-${fixture}-${attempt}`),
         providerThread,
         message: {
-          createdBy: "user",
-          creationSource: "web",
+          ...(overrides.continuation === true
+            ? { createdBy: "agent" as const, creationSource: "provider" as const }
+            : { createdBy: "user" as const, creationSource: "web" as const }),
           messageId: MessageId.make(`message-${fixture}-${attempt}`),
           text,
           attachments: [],
         },
-        modelSelection: MODEL_SELECTION,
-        runtimePolicy: RUNTIME_POLICY,
+        modelSelection: overrides.modelSelection ?? MODEL_SELECTION,
+        runtimePolicy: overrides.runtimePolicy ?? RUNTIME_POLICY,
       });
     });
   return {
@@ -182,6 +191,10 @@ const openScripted = Effect.fn("openScripted")(function* (
 });
 
 const isTerminal = (event: Event) => event.type === "turn.terminal";
+// Lets forked fibers reach their sleeps before the test clock moves.
+const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, {
+  discard: true,
+});
 const turnItems = (events: ReadonlyArray<Event>) =>
   events.flatMap((event) => (event.type === "turn_item.updated" ? [event.turnItem] : []));
 
@@ -194,6 +207,10 @@ describe("ClaudeTerminalAdapterV2", () => {
           CLAUDECODE: "1",
           CLAUDE_CODE_CHILD_SESSION: "1",
           CLAUDE_CODE_SESSION_ID: "outer-session",
+          CLAUDE_CODE_ENTRYPOINT: "t3-code",
+          CLAUDE_CODE_SSE_PORT: "51234",
+          CLAUDE_CODE_MAX_OUTPUT_TOKENS: "64000",
+          CLAUDE_CODE_SOME_FUTURE_SETTING: "1",
         },
       });
 
@@ -206,15 +223,26 @@ describe("ClaudeTerminalAdapterV2", () => {
       assert.equal(args[sessionFlag + 1], providerThread.nativeThreadRef?.nativeId);
       assert.notInclude(args, "--resume");
       for (const flag of FORBIDDEN_FLAGS) assert.notInclude(args, flag);
-      const settings = args[args.indexOf("--settings") + 1] ?? "";
+      // Inline JSON in argv does not survive ConPTY quoting on Windows; the flag takes a file.
+      const [settingsFile] = probe.settingsFiles;
+      assert.equal(args[args.indexOf("--settings") + 1], settingsFile?.path);
+      const settings = settingsFile?.contents ?? "";
       assert.include(settings, "/api/provider-hooks/claude");
       assert.notInclude(settings, "scripted-hook-token");
       assert.equal(launch?.env["T3_CLAUDE_HOOK_TOKEN"], "scripted-hook-token");
       assert.equal(launch?.env["PATH"], "/usr/bin");
       // A server started from inside Claude Code would otherwise turn off the child's transcript.
-      for (const marker of ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"]) {
+      for (const marker of [
+        "CLAUDECODE",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SSE_PORT",
+      ]) {
         assert.notProperty(launch?.env ?? {}, marker);
       }
+      assert.equal(launch?.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "64000");
+      assert.equal(launch?.env["CLAUDE_CODE_SOME_FUTURE_SETTING"], "1");
     }).pipe(Effect.provide(testLayer)),
   );
 
@@ -387,6 +415,17 @@ describe("ClaudeTerminalAdapterV2", () => {
         assert.equal(request.driver, "claudeAgent");
         assert.equal(request.delivery ?? "adapter_buffered", "adapter_buffered");
         assert.deepEqual(session.probe.writes, []);
+
+        yield* session.startTurn("", { continuation: true });
+        const typed = yield* session.until(
+          (event) => event.type === "message.updated" && event.message.role === "user",
+        );
+        assert.equal(
+          typed.type === "message.updated" ? typed.message.text : null,
+          "hello after trust",
+        );
+        const terminal = yield* session.until(isTerminal);
+        assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "completed");
       }).pipe(Effect.provide(testLayer)),
   );
 
@@ -427,6 +466,129 @@ describe("ClaudeTerminalAdapterV2", () => {
       assert.notInclude(resumed, "--session-id");
       for (const flag of FORBIDDEN_FLAGS) assert.notInclude(resumed, flag);
       assert.equal(session.probe.transcriptRequests.at(-1)?.startAt, "end");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect.each([
+    {
+      change: "permission mode",
+      overrides: {
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          ...RUNTIME_POLICY,
+          runtimeMode: "full-access",
+        }),
+      },
+      flag: "--permission-mode",
+      value: "bypassPermissions",
+    },
+    {
+      change: "model",
+      overrides: { modelSelection: { ...MODEL_SELECTION, model: "claude-sonnet-4-5" } },
+      flag: "--model",
+      value: "claude-sonnet-4-5",
+    },
+  ] as const)(
+    "relaunches the same session with --resume when the $change changes between turns",
+    ({ overrides, flag, value }) =>
+      Effect.gen(function* () {
+        const session = yield* openScripted("claude_terminal_basic");
+        const [prompt1, prompt2] = (session.transcript.metadata?.["prompts"] ??
+          []) as Array<string>;
+        yield* session.startTurn(prompt1!);
+        yield* session.until(isTerminal);
+        const nativeId = session.providerThread.nativeThreadRef?.nativeId;
+
+        yield* session.startTurn(prompt2!, overrides);
+        const terminal = yield* session.until(isTerminal);
+
+        assert.lengthOf(session.probe.launches, 2);
+        const relaunched = session.probe.launches[1]?.args ?? [];
+        assert.equal(relaunched[relaunched.indexOf("--resume") + 1], nativeId);
+        assert.notInclude(relaunched, "--session-id");
+        assert.equal(relaunched[relaunched.indexOf(flag) + 1], value);
+        assert.equal(session.probe.writes.at(-1), `\x1b[200~${prompt2}\x1b[201~\r`);
+        assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "completed");
+      }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("keeps the process when a turn repeats the launch policy and model", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic");
+      const [prompt1, prompt2] = (session.transcript.metadata?.["prompts"] ?? []) as Array<string>;
+      yield* session.startTurn(prompt1!);
+      yield* session.until(isTerminal);
+      yield* session.startTurn(prompt2!);
+      yield* session.until(isTerminal);
+
+      assert.lengthOf(session.probe.launches, 1);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("fails a turn that waits for workspace trust when claude exits instead", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_terminal_prompt", {
+        holdAtLabel: "hook:SessionStart",
+      });
+      yield* session.probe.held;
+      const turn = yield* session.startTurn("hello").pipe(Effect.flip, Effect.forkScoped);
+      yield* session.until(
+        (event) =>
+          event.type === "provider_session.updated" &&
+          event.providerSession.startupPhase === "terminal_input",
+      );
+
+      yield* settle;
+      yield* session.probe.exit(1);
+      const error = yield* Fiber.join(turn);
+
+      assert.include(String(error.cause), "trust");
+      assert.deepEqual(session.probe.writes, []);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("ends the turn interrupted when Stop comes before claude took the prompt", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", {
+        holdAtLabel: "hook:UserPromptSubmit",
+      });
+      yield* session.startTurn("hello spike line one\nline two");
+      const started = yield* session.until((event) => event.type === "provider_turn.updated");
+      yield* session.probe.held;
+      if (started.type !== "provider_turn.updated") return;
+
+      const interrupt = yield* session.runtime
+        .interruptTurn({
+          providerThread: session.providerThread,
+          providerTurnId: started.providerTurn.id,
+        })
+        .pipe(Effect.forkScoped);
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT);
+      yield* Fiber.join(interrupt);
+      const terminal = yield* session.until(isTerminal);
+
+      assert.equal(session.probe.writes.at(-1), "\x1b");
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "interrupted");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("fails a turn whose prompt claude never takes and points to the Terminal view", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", {
+        holdAtLabel: "hook:UserPromptSubmit",
+      });
+      yield* session.startTurn("hello spike line one\nline two");
+      yield* session.probe.held;
+
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_SUBMIT_WAIT);
+      const terminal = yield* session.until(isTerminal);
+
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "failed");
+      assert.include(
+        terminal.type === "turn.terminal" ? (terminal.failure?.message ?? "") : "",
+        "Terminal view",
+      );
     }).pipe(Effect.provide(testLayer)),
   );
 

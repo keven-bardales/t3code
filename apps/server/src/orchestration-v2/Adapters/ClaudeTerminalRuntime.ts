@@ -7,6 +7,9 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import { claudeHookBridgeCommand } from "../../cli/claudeHookBridge.ts";
 
 import * as TerminalManager from "../../terminal/Manager.ts";
 import * as ClaudeTerminalHooks from "./ClaudeTerminalHooks.ts";
@@ -38,10 +41,7 @@ export interface ClaudeTerminalTranscriptInput {
 
 export interface ClaudeTerminalHookSession extends ClaudeTerminalHooks.ClaudeHookSession {
   /** Present when SessionStart can reach the endpoint through the command-hook bridge. */
-  readonly sessionStartBridge?: {
-    readonly nodePath: string;
-    readonly bridgeScriptPath: string;
-  };
+  readonly sessionStartBridge?: { readonly command: ReadonlyArray<string> };
 }
 
 export class ClaudeTerminalLaunchError extends Schema.TaggedError<ClaudeTerminalLaunchError>()(
@@ -63,6 +63,10 @@ export interface ClaudeTerminalRuntimeShape {
   readonly transcript: (
     input: ClaudeTerminalTranscriptInput,
   ) => Effect.Effect<ClaudeTranscriptTail, never, Scope.Scope>;
+  /** Writes `--settings` JSON to a file that lives as long as the scope; returns its path. */
+  readonly writeSettings: (
+    contents: string,
+  ) => Effect.Effect<string, ClaudeTerminalLaunchError, Scope.Scope>;
   /** Whether the CLI will skip its "trust this folder" dialog for `cwd`. */
   readonly isWorkspaceTrusted: (input: {
     readonly cwd: string;
@@ -78,6 +82,7 @@ const unavailable = (): ClaudeTerminalRuntimeShape => {
     launch: () => Effect.fail(missing),
     hooks: () => Effect.die(missing),
     transcript: () => Effect.die(missing),
+    writeSettings: () => Effect.fail(missing),
     isWorkspaceTrusted: () => Effect.succeed(true),
   };
 };
@@ -117,6 +122,17 @@ export const layer = Layer.effect(
     const hooks = yield* ClaudeTerminalHooks.ClaudeTerminalHooks;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    // In a bundle import.meta.url is bin.mjs; development runs this source module.
+    const bridgeEntry = yield* path
+      .fromFileUrl(
+        new URL(import.meta.url.endsWith(".ts") ? "../../bin.ts" : "./bin.mjs", import.meta.url),
+      )
+      .pipe(Effect.orDie);
+    const bridgeCommand = claudeHookBridgeCommand({
+      executablePath: yield* HostProcess.ExecutablePath,
+      isExecutable: yield* HostProcess.IsExecutable,
+      entryPath: bridgeEntry,
+    });
 
     const launch = Effect.fn("ClaudeTerminalRuntime.launch")(function* (
       input: ClaudeTerminalLaunchInput,
@@ -171,10 +187,7 @@ export const layer = Layer.effect(
       const session = yield* hooks.issue(sessionKey);
       return {
         ...session,
-        sessionStartBridge: {
-          nodePath: process.execPath,
-          bridgeScriptPath: hooks.bridgeScriptPath,
-        },
+        sessionStartBridge: { command: bridgeCommand },
       } satisfies ClaudeTerminalHookSession;
     });
 
@@ -183,6 +196,24 @@ export const layer = Layer.effect(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       );
+
+    const writeSettings = Effect.fn("ClaudeTerminalRuntime.writeSettings")(
+      function* (contents: string) {
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-claude-settings-",
+        });
+        const file = path.join(directory, "settings.json");
+        yield* fileSystem.writeFileString(file, contents);
+        return file;
+      },
+      Effect.mapError(
+        (cause) =>
+          new ClaudeTerminalLaunchError({
+            detail: "Could not write the claude settings file.",
+            cause,
+          }),
+      ),
+    );
 
     const isWorkspaceTrusted = Effect.fn("ClaudeTerminalRuntime.isWorkspaceTrusted")(
       function* (input: { readonly cwd: string; readonly claudeJsonPath: string }) {
@@ -197,6 +228,7 @@ export const layer = Layer.effect(
       launch,
       hooks: issueHooks,
       transcript,
+      writeSettings,
       isWorkspaceTrusted,
     } satisfies ClaudeTerminalRuntimeShape;
   }),

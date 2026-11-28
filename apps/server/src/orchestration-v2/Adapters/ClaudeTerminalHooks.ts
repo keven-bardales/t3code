@@ -4,9 +4,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -14,8 +12,10 @@ import { HttpIncomingMessage, HttpRouter, HttpServer, HttpServerRequest } from "
 import { HttpServerResponse } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
+import { CLAUDE_HOOK_TOKEN_ENV } from "../../cli/claudeHookBridge.ts";
+
 const CLAUDE_HOOK_ROUTE = "/api/provider-hooks/claude";
-export const CLAUDE_HOOK_TOKEN_ENV = "T3_CLAUDE_HOOK_TOKEN";
+export { CLAUDE_HOOK_TOKEN_ENV };
 
 // PostToolUse carries the whole tool response, which outgrows the 1 MiB API default.
 const CLAUDE_HOOK_MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -65,8 +65,6 @@ export class ClaudeTerminalHooks extends Context.Service<
   {
     /** Issues a bearer token for one `claude` process; it stops working when the scope closes. */
     readonly issue: (sessionKey: string) => Effect.Effect<ClaudeHookSession, never, Scope.Scope>;
-    /** Script that forwards a command hook's stdin to the endpoint; SessionStart needs it. */
-    readonly bridgeScriptPath: string;
     readonly deliver: (
       token: string,
       payload: unknown,
@@ -99,33 +97,12 @@ const permissionReply = (decision: ClaudePermissionDecision) => ({
   },
 });
 
-// Never blocks the CLI: any failure, including a missing token, exits 0 with no output.
-const CLAUDE_HOOK_BRIDGE_SOURCE = `const endpoint = process.argv[2];
-const token = process.env.${CLAUDE_HOOK_TOKEN_ENV};
-const done = () => process.exit(0);
-let body = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  body += chunk;
-});
-process.stdin.on("error", done);
-process.stdin.on("end", () => {
-  if (!endpoint || !token) return done();
-  fetch(endpoint, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer " + token },
-    body,
-    signal: AbortSignal.timeout(5000),
-  }).then(done, done);
-});
-`;
-
 const quoteCommandPart = (value: string) => `"${value.replaceAll("\\", "/")}"`;
 
 /** `--settings` hooks: HTTP for everything the CLI posts, a command bridge for SessionStart. */
 export const buildClaudeHookSettings = (
   endpoint: string,
-  sessionStart?: { readonly nodePath: string; readonly bridgeScriptPath: string },
+  sessionStart?: { readonly command: ReadonlyArray<string> },
 ) => {
   const hooks: Record<
     string,
@@ -152,9 +129,10 @@ export const buildClaudeHookSettings = (
         hooks: [
           {
             type: "command",
-            command: [sessionStart.nodePath, sessionStart.bridgeScriptPath, endpoint]
+            // The desktop runs this executable as Electron; Claude's own env must not carry the flag.
+            command: `ELECTRON_RUN_AS_NODE=1 ${[...sessionStart.command, endpoint]
               .map(quoteCommandPart)
-              .join(" "),
+              .join(" ")}`,
             timeout: 10,
           },
         ],
@@ -168,17 +146,11 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const httpServer = yield* HttpServer.HttpServer;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   const channels = new Map<string, HookChannel>();
 
   const endpoint = NetAddress.isInetAddress(httpServer.address)
     ? `http://${endpointHost(httpServer.address.address)}:${httpServer.address.port}${CLAUDE_HOOK_ROUTE}`
     : `http://127.0.0.1${CLAUDE_HOOK_ROUTE}`;
-
-  const bridgeDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-hooks-" });
-  const bridgeScriptPath = path.join(bridgeDir, "claude-hook-bridge.mjs");
-  yield* fileSystem.writeFileString(bridgeScriptPath, CLAUDE_HOOK_BRIDGE_SOURCE);
 
   const hashToken = (token: string) =>
     digest
@@ -270,7 +242,7 @@ const make = Effect.gen(function* () {
       : { authorized: true, reply: permissionReply(decision) };
   });
 
-  return ClaudeTerminalHooks.of({ issue, bridgeScriptPath, deliver, authorize });
+  return ClaudeTerminalHooks.of({ issue, deliver, authorize });
 });
 
 export const layer = Layer.effect(ClaudeTerminalHooks, make);

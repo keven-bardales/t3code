@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- runs the bridge script the way the CLI runs a command hook.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -13,10 +14,17 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServer } from "effect/http";
 
+import { claudeHookBridgeCommand } from "../../cli/claudeHookBridge.ts";
 import * as ClaudeTerminalHooks from "./ClaudeTerminalHooks.ts";
 import { fixtureHookEvents, readClaudeTerminalFixture } from "../testkit/claudeTerminalFixtures.ts";
 
 const ROUTE = "/api/provider-hooks/claude";
+const BIN_ENTRY = NodeURL.fileURLToPath(new URL("../../bin.ts", import.meta.url));
+const BRIDGE_LAUNCH = {
+  executablePath: process.execPath,
+  isExecutable: false,
+  entryPath: BIN_ENTRY,
+};
 
 const serveHooks = Effect.gen(function* () {
   const services = yield* Layer.build(
@@ -170,14 +178,15 @@ describe("ClaudeTerminalHooks", () => {
       const { hooks } = yield* serveHooks;
       const session = yield* hooks.issue("thread-1:provider-session-1");
       const settings = ClaudeTerminalHooks.buildClaudeHookSettings(session.endpoint, {
-        nodePath: process.execPath,
-        bridgeScriptPath: hooks.bridgeScriptPath,
+        command: claudeHookBridgeCommand(BRIDGE_LAUNCH),
       });
       const [hook] = settings.hooks["SessionStart"]?.[0]?.hooks ?? [];
 
       assert.equal(hook?.["type"], "command");
-      assert.include(String(hook?.["command"]), session.endpoint);
-      assert.include(String(hook?.["command"]), "claude-hook-bridge.mjs");
+      assert.equal(
+        hook?.["command"],
+        `ELECTRON_RUN_AS_NODE=1 "${process.execPath.replaceAll("\\", "/")}" "${BIN_ENTRY.replaceAll("\\", "/")}" "__claude-hook-bridge" "${session.endpoint}"`,
+      );
       assert.notInclude(JSON.stringify(settings), session.token);
     }),
   );
@@ -193,14 +202,11 @@ describe("ClaudeTerminalHooks", () => {
       const exitCode = yield* Effect.promise(
         () =>
           new Promise<number | null>((resolve) => {
-            const child = NodeChildProcess.spawn(
-              process.execPath,
-              [hooks.bridgeScriptPath, session.endpoint],
-              {
-                env: { ...process.env, T3_CLAUDE_HOOK_TOKEN: session.token },
-                stdio: ["pipe", "ignore", "ignore"],
-              },
-            );
+            const [command, ...args] = claudeHookBridgeCommand(BRIDGE_LAUNCH);
+            const child = NodeChildProcess.spawn(command!, [...args, session.endpoint], {
+              env: { ...process.env, T3_CLAUDE_HOOK_TOKEN: session.token },
+              stdio: ["pipe", "ignore", "ignore"],
+            });
             child.on("exit", resolve);
             child.stdin.end(JSON.stringify(start!.event));
           }),

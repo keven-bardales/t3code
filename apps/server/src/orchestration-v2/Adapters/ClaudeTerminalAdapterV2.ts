@@ -80,7 +80,16 @@ import { type ClaudeTranscriptEntry, mapTranscriptEntry } from "./ClaudeTerminal
 const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
 const READY_WAIT = Duration.seconds(30);
 const INTERRUPT_WAIT = Duration.seconds(30);
+/** How long a pasted prompt may sit in the TUI before the turn fails. */
+export const CLAUDE_TERMINAL_SUBMIT_WAIT = Duration.seconds(30);
+/** How long Stop waits for the CLI to take a prompt before it ends the turn itself. */
+export const CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT = Duration.seconds(5);
+// Stop can reach the hook before the last JSONL lines; fs.watch on Windows may miss that write.
+const STOP_TAIL_RETRIES = [100, 300, 1000, 2000, 4000].map((millis) => Duration.millis(millis));
 const DECLINE_MESSAGE = "The user declined this in T3 Code.";
+const TURN_ENDED_MESSAGE = "The turn ended in T3 Code before this was answered.";
+const NOT_SUBMITTED_MESSAGE =
+  "Claude did not take the prompt. Open the Terminal view to see what it is waiting for.";
 
 const ClaudeTerminalProviderCapabilitiesV2 = {
   ...ClaudeProviderCapabilitiesV2,
@@ -147,39 +156,28 @@ export interface ClaudeTerminalAdapterV2Options {
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
 }
 
-// User configuration keeps working; the rest of CLAUDE_CODE_* marks a parent Claude session,
-// and a child that inherits it stops writing its transcript.
-const KEPT_CLAUDE_CODE_VARIABLES = new Set([
+// A Claude Code session that launched T3 exports these; a child that inherits them acts as part
+// of that session and stops writing its own transcript.
+const PARENT_SESSION_VARIABLES = new Set([
+  "CLAUDECODE",
   "CLAUDE_CODE_ENTRYPOINT",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-  "CLAUDE_CODE_GIT_BASH_PATH",
-  "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-  "CLAUDE_CODE_CLIENT_CERT",
-  "CLAUDE_CODE_CLIENT_KEY",
-  "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
-  "CLAUDE_CODE_SUBAGENT_MODEL",
-  "CLAUDE_CODE_SHELL",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SSE_PORT",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_HOST_SESSION_ID",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_CODE_DESKTOP_APP_VERSION",
+  "CLAUDE_PID",
+  "CLAUDE_AGENT_SDK_VERSION",
 ]);
-const KEPT_CLAUDE_CODE_PREFIXES = [
-  "CLAUDE_CODE_USE_",
-  "CLAUDE_CODE_SKIP_",
-  "CLAUDE_CODE_DISABLE_",
-  "CLAUDE_CODE_ENABLE_",
-];
 
 function claudeTerminalEnvironment(environment: NodeJS.ProcessEnv): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [name, value] of Object.entries(environment)) {
-    if (value === undefined || name === "CLAUDECODE") continue;
-    if (
-      name.startsWith("CLAUDE_CODE_") &&
-      !KEPT_CLAUDE_CODE_VARIABLES.has(name) &&
-      !KEPT_CLAUDE_CODE_PREFIXES.some((prefix) => name.startsWith(prefix))
-    ) {
-      continue;
-    }
-    result[name] = value;
+    if (value !== undefined && !PARENT_SESSION_VARIABLES.has(name)) result[name] = value;
   }
   return result;
 }
@@ -229,6 +227,7 @@ interface ActiveTurn {
 /** A prompt typed in the TUI before T3 Code started a run for it. */
 interface Wake {
   readonly promptId: string;
+  readonly prompt: string | undefined;
   readonly hooks: Array<ClaudeHookEvent>;
 }
 
@@ -247,7 +246,26 @@ interface Launch {
   readonly poke: Effect.Effect<void>;
   readonly respond: ClaudeTerminalRuntime.ClaudeTerminalHookSession["respond"];
   readonly trusted: boolean;
+  /** Settles on SessionStart; fails when this process exits or is replaced first. */
+  readonly ready: Deferred.Deferred<void, string>;
+  readonly nativeId: string;
+  readonly threadId: string;
+  readonly settings: LaunchSettings;
+  /** Whether the CLI has a conversation on disk to `--resume`. */
+  hasConversation: boolean;
 }
+
+/** What a running process was started with; a turn that asks for other values relaunches it. */
+interface LaunchSettings {
+  readonly permissionMode: string;
+  readonly model: string;
+  readonly cwd: string;
+}
+
+const sameLaunchSettings = (left: LaunchSettings, right: LaunchSettings) =>
+  left.permissionMode === right.permissionMode &&
+  left.model === right.model &&
+  left.cwd === right.cwd;
 
 export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV2")(function* (
   options: ClaudeTerminalAdapterV2Options,
@@ -278,9 +296,13 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
     expandHomePath(options.settings.binaryPath, homeDirectory),
     options.environment,
   );
-  // An npm install without the native binary resolves to its cli.js, which needs a JS runtime.
+  // An npm install without the native binary resolves to its cli.js, which needs a JS runtime. A
+  // single executable runs only T3 Code itself, so that case uses the node on PATH.
   const command = executable.endsWith(".js")
-    ? { command: process.execPath, prefix: [executable] }
+    ? {
+        command: (yield* HostProcess.IsExecutable) ? "node" : yield* HostProcess.ExecutablePath,
+        prefix: [executable],
+      }
     : { command: executable, prefix: [] };
 
   const protocolError = (detail: string, cause?: unknown) =>
@@ -329,7 +351,6 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
       let thread: OrchestrationV2ProviderThread | undefined;
       let launch: Launch | undefined;
       let generation = 0;
-      let ready = yield* Deferred.make<void>();
       let active: ActiveTurn | undefined;
       let wake: Wake | undefined;
       let stopped = false;
@@ -679,7 +700,15 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           yield* publishTool(turn, tool);
         }
         for (const entry of pending.values()) {
-          if (entry.turn === turn) yield* settleRequest(entry, "cancelled");
+          if (entry.turn !== turn) continue;
+          // The CLI would otherwise hold the tool until the hook times out.
+          if (launch) {
+            yield* launch.respond(entry.hookRequestId, {
+              behavior: "deny",
+              message: TURN_ENDED_MESSAGE,
+            });
+          }
+          yield* settleRequest(entry, "cancelled");
         }
         turn.providerTurn = { ...turn.providerTurn, status, completedAt };
         yield* emit({
@@ -823,14 +852,26 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             const entry = [...pending.values()].find(
               (candidate) => candidate.hookRequestId === event.requestId,
             );
-            if (entry) yield* settleRequest(entry, "resolved");
+            if (entry) yield* settleRequest(entry, "cancelled");
             return;
           }
           case "Stop": {
             turn.stopMessage = stringField(payload, "last_assistant_message");
             if (turn.stopMessage !== undefined && turn.stopMessage === turn.lastText) {
-              yield* finish(turn, "completed");
+              return yield* finish(turn, "completed");
             }
+            const current = launch;
+            if (!current) return;
+            yield* Effect.forEach(
+              STOP_TAIL_RETRIES,
+              (delay) =>
+                Effect.sleep(delay).pipe(
+                  Effect.andThen(
+                    Effect.suspend(() => (active === turn ? current.poke : Effect.void)),
+                  ),
+                ),
+              { discard: true },
+            ).pipe(Effect.forkIn(current.scope));
             return;
           }
           case "StopFailure": {
@@ -851,26 +892,28 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         const promptId = stringField(event.payload, "prompt_id");
         switch (event.name) {
           case "SessionStart":
-            yield* Deferred.succeed(ready, undefined);
+            if (launch) yield* Deferred.succeed(launch.ready, undefined);
             yield* updateSession(active ? "running" : "ready", { startupPhase: undefined });
             return;
           case "UserPromptSubmit": {
             if (promptId === undefined) return;
+            if (launch) launch.hasConversation = true;
             if (active && active.promptId === undefined) {
               active.promptId = promptId;
               yield* Deferred.succeed(active.submitted, undefined);
               return yield* flushSegment(active);
             }
             if (active || wake || !thread?.appThreadId) return;
-            const held: Wake = { promptId, hooks: [] };
-            wake = held;
             const prompt = stringField(event.payload, "prompt");
+            const held: Wake = { promptId, prompt, hooks: [] };
+            wake = held;
             yield* updateSession("running");
             yield* continuationRequests.offer({
               threadId: thread.appThreadId,
               providerThreadId: thread.id,
               driver: CLAUDE_PROVIDER,
-              detail: prompt && prompt.trim().length > 0 ? prompt : null,
+              // The run shows the typed prompt as its user message; see publishTypedPrompt.
+              detail: null,
               delivery: "adapter_buffered",
               dispatchIfCurrent: (dispatch) =>
                 Effect.suspend(() =>
@@ -897,7 +940,9 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
       const onExit = Effect.fnUntraced(function* (owner: number, exitCode: number) {
         if (owner !== generation || stopped) return;
         stopped = true;
+        const ended = launch;
         launch = undefined;
+        if (ended) yield* Deferred.fail(ended.ready, `exited with code ${exitCode}`);
         const message = `The claude process exited with code ${exitCode}.`;
         if (active) yield* finish(active, "failed", message, "transport_error");
         for (const entry of pending.values()) yield* settleRequest(entry, "cancelled");
@@ -906,11 +951,21 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         yield* Queue.end(events);
       });
 
+      const launchSettingsFor = (
+        selection: ProviderAdapter.ProviderAdapterV2OpenSessionInput["modelSelection"],
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+      ): LaunchSettings => ({
+        permissionMode: permissionModeForClaudeRuntimePolicy(runtimePolicy),
+        model: selection.model.trim(),
+        cwd: runtimePolicy.cwd ?? homeDirectory,
+      });
+
       const stopProcess = Effect.fnUntraced(function* () {
         const current = launch;
         if (!current) return;
         generation++;
         launch = undefined;
+        yield* Deferred.fail(current.ready, "was restarted");
         yield* current.process.close;
         yield* Scope.close(current.scope, Exit.void);
       });
@@ -925,21 +980,28 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         yield* stopProcess();
         const owner = ++generation;
         stopped = false;
-        ready = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void, string>();
+        const settings = launchSettingsFor(selection, runtimePolicy);
+        const cwd = settings.cwd;
+        session = { ...session, cwd, model: selection.model };
         const launchScope = yield* Scope.fork(scope);
         const inLaunch = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) =>
           effect.pipe(Effect.provideService(Scope.Scope, launchScope));
         const hooks = yield* inLaunch(runtimeSeam.hooks(`${options.instanceId}:${nativeId}`));
-        const hookSettings = buildClaudeHookSettings(hooks.endpoint, hooks.sessionStartBridge);
+        const settingsPath = yield* inLaunch(
+          runtimeSeam.writeSettings(
+            jsonArgument(buildClaudeHookSettings(hooks.endpoint, hooks.sessionStartBridge)),
+          ),
+        ).pipe(Effect.mapError((cause) => protocolError(cause.detail, cause)));
         const extraDirs = [options.attachmentsDir, ...(runtimePolicy.workspace?.extraRoots ?? [])];
         const args = [
           ...command.prefix,
           mode === "new" ? "--session-id" : "--resume",
           nativeId,
           "--settings",
-          jsonArgument(hookSettings),
+          settingsPath,
           "--permission-mode",
-          permissionModeForClaudeRuntimePolicy(runtimePolicy),
+          settings.permissionMode,
           ...(selection.model.trim().length > 0 ? ["--model", selection.model] : []),
           ...extraDirs.flatMap((dir) => ["--add-dir", dir]),
           ...tokenizeCliArgs(options.settings.launchArgs),
@@ -978,6 +1040,11 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           poke: transcript.poke,
           respond: hooks.respond,
           trusted,
+          ready,
+          nativeId,
+          threadId,
+          settings,
+          hasConversation: mode === "resume",
         };
         const guarded = <A>(effect: Effect.Effect<A>) =>
           permit.withPermits(1)(
@@ -1084,6 +1151,89 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         return `${TERMINAL_BRACKETED_PASTE_START}${text}${TERMINAL_BRACKETED_PASTE_END}\r`;
       });
 
+      const relaunchForTurn = Effect.fnUntraced(function* (
+        turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+      ) {
+        const current = launch;
+        if (!current || active || wake) return;
+        if (
+          sameLaunchSettings(
+            current.settings,
+            launchSettingsFor(turnInput.modelSelection, turnInput.runtimePolicy),
+          )
+        ) {
+          return;
+        }
+        yield* startProcess(
+          current.nativeId,
+          current.hasConversation ? "resume" : "new",
+          turnInput.modelSelection,
+          turnInput.runtimePolicy,
+          current.threadId,
+        );
+      });
+
+      const publishTypedPrompt = Effect.fnUntraced(function* (turn: ActiveTurn, text: string) {
+        const time = yield* DateTime.now;
+        const key = `prompt:${turn.promptId}`;
+        const base = baseItem(turn, key, time);
+        const messageId = idAllocator.derive.messageFromProviderItem({
+          driver: CLAUDE_PROVIDER,
+          nativeItemId: `${options.instanceId}:${turn.input.providerThread.id}:${key}`,
+        });
+        yield* emit({
+          type: "message.updated",
+          driver: CLAUDE_PROVIDER,
+          message: {
+            id: messageId,
+            threadId: turn.input.threadId,
+            runId: turn.input.runId,
+            nodeId: turn.input.rootNodeId,
+            role: "user",
+            text,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: time,
+            updatedAt: time,
+          },
+        });
+        yield* emit({
+          type: "turn_item.updated",
+          driver: CLAUDE_PROVIDER,
+          turnItem: {
+            ...base,
+            createdBy: "agent",
+            creationSource: "provider",
+            nodeId: turn.input.rootNodeId,
+            nativeItemRef: nativeRef(key, "weak"),
+            status: "completed",
+            title: null,
+            completedAt: time,
+            type: "user_message",
+            messageId,
+            inputIntent: "turn_start",
+            text,
+            attachments: [],
+          },
+        });
+      });
+
+      const watchSubmit = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        const submitted = yield* Deferred.await(turn.submitted).pipe(
+          Effect.timeoutOption(CLAUDE_TERMINAL_SUBMIT_WAIT),
+        );
+        if (submitted._tag === "Some") return;
+        yield* permit.withPermits(1)(
+          Effect.suspend(() =>
+            active === turn && turn.promptId === undefined
+              ? finish(turn, "failed", NOT_SUBMITTED_MESSAGE)
+              : Effect.void,
+          ),
+        );
+      });
+
       const startTurn = Effect.fnUntraced(function* (
         turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
       ) {
@@ -1091,9 +1241,18 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           turnInput.message.createdBy === "agent" &&
           turnInput.message.creationSource === "provider";
         if (!continuation) {
+          yield* permit.withPermits(1)(relaunchForTurn(turnInput));
           const current = launch;
           if (current) {
-            const waiting = Deferred.await(ready);
+            const waiting = Deferred.await(current.ready).pipe(
+              Effect.mapError((reason) =>
+                protocolError(
+                  current.trusted
+                    ? `The claude process ${reason} before it was ready.`
+                    : `The claude process ${reason} while it waited for you to trust this folder. Open the Terminal view and choose to trust it.`,
+                ),
+              ),
+            );
             yield* current.trusted
               ? waiting.pipe(Effect.timeoutOption(READY_WAIT), Effect.asVoid)
               : waiting;
@@ -1158,6 +1317,9 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             if (continuation && !adopted) return yield* finish(turn, "completed");
             if (adopted) {
               yield* Deferred.succeed(turn.submitted, undefined);
+              if (adopted.prompt !== undefined && adopted.prompt.trim().length > 0) {
+                yield* publishTypedPrompt(turn, adopted.prompt);
+              }
               for (const event of adopted.hooks) {
                 if (active !== turn) break;
                 yield* applyHook(turn, event);
@@ -1165,6 +1327,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
               return yield* flushSegment(turn);
             }
             yield* current.process.write(yield* prompt(turnInput.message));
+            yield* watchSubmit(turn).pipe(Effect.forkIn(current.scope));
           }),
         );
       });
@@ -1175,11 +1338,18 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         const turn = active;
         if (!turn || turn.providerTurn.id !== args.providerTurnId) return;
         // Esc before the CLI took the prompt would clear the composer, not stop a turn.
-        yield* Effect.raceFirst(Deferred.await(turn.submitted), Deferred.await(turn.done));
+        const taken = yield* Effect.raceFirst(
+          Deferred.await(turn.submitted),
+          Deferred.await(turn.done),
+        ).pipe(Effect.timeoutOption(CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT));
         if (yield* Deferred.isDone(turn.done)) return;
         const current = launch;
         if (!current) return;
         yield* current.process.write("\x1b");
+        // The prompt sits in a dialog or the composer; nothing will report the turn's end.
+        if (taken._tag === "None") {
+          return yield* permit.withPermits(1)(finish(turn, "interrupted"));
+        }
         yield* Deferred.await(turn.done).pipe(
           Effect.timeoutOption(INTERRUPT_WAIT),
           Effect.flatMap((result) =>

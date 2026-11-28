@@ -38,10 +38,12 @@ export interface ScriptedClaudeTerminalProbe {
   /** Writes that did not match the next expected `pty.write`. */
   readonly unexpectedWrites: ReadonlyArray<string>;
   readonly permissionReplies: ReadonlyArray<ClaudePermissionDecision>;
+  /** Contents of every `--settings` file the adapter wrote, by launch. */
+  readonly settingsFiles: ReadonlyArray<{ readonly path: string; readonly contents: string }>;
   /** Succeeds once the release loop stops at `holdAtLabel`. */
   readonly held: Effect.Effect<void>;
   readonly resume: Effect.Effect<void>;
-  /** Ends the PTY as if the `claude` process exited. */
+  /** Ends the latest PTY as if the `claude` process exited. */
   readonly exit: (exitCode: number) => Effect.Effect<void>;
   /** Inbound and expected frames not yet consumed. */
   readonly remaining: Effect.Effect<ReadonlyArray<ProviderReplayEntry>>;
@@ -57,12 +59,14 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
     const transcriptRequests: Array<ClaudeTerminalRuntime.ClaudeTerminalTranscriptInput> = [];
     const unexpectedWrites: Array<string> = [];
     const permissionReplies: Array<ClaudePermissionDecision> = [];
+    const settingsFiles: Array<{ readonly path: string; readonly contents: string }> = [];
     const hookEvents = yield* Queue.unbounded<ClaudeHookEvent>();
     const transcriptEntries = yield* Queue.unbounded<ClaudeTranscriptEntry>();
     const pendingPermissions = new Map<string, Deferred.Deferred<ClaudePermissionDecision>>();
     const held = yield* Deferred.make<void>();
     const resumed = yield* Deferred.make<void>();
-    const exited = yield* Deferred.make<{ readonly exitCode: number }>();
+    // One exit per launch: closing a process for a relaunch must not end the next one.
+    let exited = yield* Deferred.make<{ readonly exitCode: number }>();
     const releasing = yield* Semaphore.make(1);
     let permissionCount = 0;
     let holdLabel = options.holdAtLabel;
@@ -116,8 +120,18 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
           const scope = yield* Effect.scope;
           const first = launches.length === 0;
           launches.push(input);
-          // Only the first launch replays the recording; a resumed process starts idle.
+          const processExit = first
+            ? exited
+            : yield* Deferred.make<{ readonly exitCode: number }>();
+          exited = processExit;
+          // Only the first launch replays the recording; a relaunched process resumes idle.
           if (first) yield* Effect.forkIn(release, scope);
+          else {
+            yield* Queue.offer(hookEvents, {
+              name: "SessionStart",
+              payload: { hook_event_name: "SessionStart", source: "resume" },
+            });
+          }
           return {
             pid: 4200 + launches.length,
             write: (data: string) =>
@@ -136,8 +150,8 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
                 yield* Ref.set(cursor, index + 1);
                 yield* Effect.forkIn(release, scope);
               }),
-            close: Deferred.succeed(exited, { exitCode: 0 }).pipe(Effect.asVoid),
-            exit: Deferred.await(exited),
+            close: Deferred.succeed(processExit, { exitCode: 0 }).pipe(Effect.asVoid),
+            exit: Deferred.await(processExit),
           };
         }),
       hooks: () =>
@@ -157,6 +171,12 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
           transcriptRequests.push(input);
           return { entries: Stream.fromQueue(transcriptEntries), poke: Effect.void };
         }),
+      writeSettings: (contents) =>
+        Effect.sync(() => {
+          const path = `/scripted/claude-settings-${settingsFiles.length + 1}.json`;
+          settingsFiles.push({ path, contents });
+          return path;
+        }),
       isWorkspaceTrusted: () => Effect.succeed(trusted),
     };
 
@@ -166,9 +186,11 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
       transcriptRequests,
       unexpectedWrites,
       permissionReplies,
+      settingsFiles,
       held: Deferred.await(held),
       resume: Deferred.succeed(resumed, undefined).pipe(Effect.asVoid),
-      exit: (exitCode) => Deferred.succeed(exited, { exitCode }).pipe(Effect.asVoid),
+      exit: (exitCode) =>
+        Effect.suspend(() => Deferred.succeed(exited, { exitCode })).pipe(Effect.asVoid),
       remaining: Ref.get(cursor).pipe(Effect.map((index) => transcript.entries.slice(index))),
     };
 

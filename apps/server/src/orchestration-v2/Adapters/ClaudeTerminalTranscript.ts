@@ -17,6 +17,8 @@ import {
 
 // Transcript lines can exceed 100 KB; one read never takes more than this.
 const CLAUDE_TRANSCRIPT_READ_BYTES = 2 * 1024 * 1024;
+// A single line over the read size (a large tool result) is re-read with a larger one, up to this.
+const CLAUDE_TRANSCRIPT_LINE_MAX_BYTES = 64 * 1024 * 1024;
 
 const INTERRUPT_MARKERS: ReadonlyMap<string, boolean> = new Map([
   ["[Request interrupted by user]", false],
@@ -264,14 +266,27 @@ export const tailClaudeTranscript = Effect.fn("ClaudeTerminalTranscript.tail")(f
         if (file === undefined) return;
         yield* watch(file);
       }
+      let byteCap = CLAUDE_TRANSCRIPT_READ_BYTES;
       while (true) {
         const chunk = yield* readContainedWorkflowFile({
           path: file,
           extension: ".jsonl",
-          byteCap: CLAUDE_TRANSCRIPT_READ_BYTES,
+          byteCap,
           configDir: input.configDir,
           fromOffset: cursor,
         });
+        // The reader skips a line longer than the cap so the cursor can move on.
+        const skippedLine = chunk.contents === "" && chunk.endOffset > chunk.startOffset;
+        if (skippedLine && byteCap < CLAUDE_TRANSCRIPT_LINE_MAX_BYTES) {
+          byteCap = Math.min(byteCap * 4, CLAUDE_TRANSCRIPT_LINE_MAX_BYTES);
+          continue;
+        }
+        if (skippedLine) {
+          yield* Effect.logWarning("claude transcript line exceeds the read limit; skipped", {
+            bytes: CLAUDE_TRANSCRIPT_LINE_MAX_BYTES,
+          });
+        }
+        byteCap = CLAUDE_TRANSCRIPT_READ_BYTES;
         cursor = { offset: chunk.endOffset, identity: chunk.identity };
         yield* Queue.offerAll(queue, decodeClaudeTranscriptLines(chunk.contents, "").entries);
         if (!chunk.truncated) return;

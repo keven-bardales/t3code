@@ -189,6 +189,49 @@ describe("tailClaudeTranscript", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("reads a line longer than one read instead of dropping it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const lines = fixtureTranscriptLines(
+        yield* readClaudeTerminalFixture("claude_terminal_tool"),
+      );
+      const result = JSON.parse(
+        lines.find((line) => JSON.stringify(JSON.parse(line)).includes("tool_result"))!,
+      );
+      const output = "y".repeat(3 * 1024 * 1024);
+      const big = {
+        ...result,
+        uuid: "big-result",
+        message: {
+          ...result.message,
+          content: [{ ...result.message.content[0], content: output }],
+        },
+      };
+      const after = { ...result, uuid: "after-big" };
+      const configDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-tail-big-" });
+      yield* writeSession(
+        configDir,
+        `${JSON.stringify(big)}
+${JSON.stringify(after)}
+`,
+      );
+
+      const tail = yield* ClaudeTerminalTranscript.tailClaudeTranscript({
+        sessionId,
+        configDir,
+        startAt: "beginning",
+      });
+      const read = yield* tail.entries.pipe(Stream.take(2), Stream.runCollect);
+
+      assert.deepEqual(
+        Array.from(read, (entry) => entry.uuid),
+        ["big-result", "after-big"],
+      );
+      const [block] = ClaudeTerminalTranscript.mapTranscriptEntry(Array.from(read)[0]!);
+      assert.include(JSON.stringify(block), output.slice(0, 1000));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("starts at the current end of the file after a restart", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

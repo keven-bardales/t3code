@@ -20,6 +20,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -102,8 +104,11 @@ const openScripted = Effect.fn("openScripted")(function* (
   fixture: ClaudeTerminalFixtureName,
   options: ScriptedClaudeTerminalOptions & {
     readonly environment?: Record<string, string>;
+    readonly modelSelection?: ModelSelection;
+    readonly adapter?: Partial<ClaudeTerminalAdapterV2.ClaudeTerminalAdapterV2Options>;
   } = {},
 ) {
+  const modelSelection = options.modelSelection ?? MODEL_SELECTION;
   const transcript = yield* readClaudeTerminalFixture(fixture);
   const scripted = yield* makeScriptedClaudeTerminalRuntime(transcript, options);
   const fileSystem = yield* FileSystem.FileSystem;
@@ -116,12 +121,13 @@ const openScripted = Effect.fn("openScripted")(function* (
     environment: options.environment ?? {},
     attachmentsDir,
     idAllocator: yield* IdAllocator.IdAllocatorV2,
+    ...options.adapter,
   }).pipe(Effect.provide(scripted.layer));
   const threadId = ThreadId.make(`thread-${fixture}`);
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId: ProviderSessionId.make(`provider-session-${fixture}`),
-    modelSelection: MODEL_SELECTION,
+    modelSelection,
     runtimePolicy: RUNTIME_POLICY,
   });
   const queue = yield* Queue.unbounded<Event>();
@@ -140,7 +146,7 @@ const openScripted = Effect.fn("openScripted")(function* (
     });
   const providerThread = yield* runtime.ensureThread({
     threadId,
-    modelSelection: MODEL_SELECTION,
+    modelSelection,
     runtimePolicy: RUNTIME_POLICY,
   });
   let attempt = 0;
@@ -173,7 +179,7 @@ const openScripted = Effect.fn("openScripted")(function* (
           text,
           attachments: [],
         },
-        modelSelection: overrides.modelSelection ?? MODEL_SELECTION,
+        modelSelection: overrides.modelSelection ?? modelSelection,
         runtimePolicy: overrides.runtimePolicy ?? RUNTIME_POLICY,
       });
     });
@@ -609,9 +615,363 @@ describe("ClaudeTerminalAdapterV2", () => {
       assert.isFalse(capabilities.subagents.supportsSubagents);
       assert.isTrue(runtime.canResumeAfterRestart);
       assert.isTrue(runtime.backgroundTasksEndWithProcess);
-      assert.deepEqual(runtime.providerSession.interactiveTerminal, {
-        terminalId: "provider-claude",
-      });
     }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("announces the provider terminal only once its process has started", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic");
+      assert.isUndefined(session.runtime.providerSession.interactiveTerminal);
+      const announced = yield* session.until(
+        (event) =>
+          event.type === "provider_session.updated" &&
+          event.providerSession.interactiveTerminal !== undefined,
+      );
+      assert.deepEqual(
+        announced.type === "provider_session.updated"
+          ? announced.providerSession.interactiveTerminal
+          : null,
+        { terminalId: "provider-claude" },
+      );
+      assert.lengthOf(session.probe.launches, 1);
+
+      const transcript = yield* readClaudeTerminalFixture("claude_terminal_basic");
+      const failing = yield* makeScriptedClaudeTerminalRuntime(transcript, { launchFails: true });
+      const adapter = yield* ClaudeTerminalAdapterV2.makeClaudeTerminalAdapterV2({
+        instanceId: INSTANCE_ID,
+        settings: TERMINAL_SETTINGS,
+        environment: {},
+        attachmentsDir: WORKTREE,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+      }).pipe(Effect.provide(failing.layer));
+      const threadId = ThreadId.make("thread-launch-fails");
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-launch-fails"),
+        modelSelection: MODEL_SELECTION,
+        runtimePolicy: RUNTIME_POLICY,
+      });
+      const events = yield* Queue.unbounded<Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      yield* runtime
+        .ensureThread({ threadId, modelSelection: MODEL_SELECTION, runtimePolicy: RUNTIME_POLICY })
+        .pipe(Effect.flip);
+      const sessions: Array<Event> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        if (event.type !== "provider_session.updated") continue;
+        sessions.push(event);
+        if (event.providerSession.status === "error") break;
+      }
+      assert.isTrue(
+        sessions.every(
+          (event) =>
+            event.type === "provider_session.updated" &&
+            event.providerSession.interactiveTerminal === undefined,
+        ),
+      );
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("passes the routed model id, --effort and the selection settings to the CLI", () =>
+    Effect.gen(function* () {
+      const routedCwds: Array<string | null> = [];
+      const session = yield* openScripted("claude_terminal_basic", {
+        modelSelection: {
+          instanceId: INSTANCE_ID,
+          model: "claude-opus-4-6",
+          options: [{ id: "effort", value: "high" }],
+        },
+        adapter: {
+          routeModelCatalog: (catalog, cwd) =>
+            Effect.sync(() => {
+              routedCwds.push(cwd);
+              return catalog;
+            }),
+        },
+      });
+
+      const args = session.probe.launches[0]?.args ?? [];
+      assert.equal(args[args.indexOf("--model") + 1], "claude-opus-4-6[1m]");
+      assert.equal(args[args.indexOf("--effort") + 1], "high");
+      assert.deepInclude(JSON.parse(session.probe.settingsFiles[0]?.contents ?? "{}"), {
+        fastMode: false,
+      });
+      assert.deepEqual(routedCwds, [WORKTREE]);
+
+      const plain = yield* openScripted("claude_terminal_tool");
+      assert.notInclude(plain.probe.launches[0]?.args ?? [], "--effort");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("clears a half-typed TUI draft before each pasted prompt", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic");
+      const [prompt1, prompt2] = (session.transcript.metadata?.["prompts"] ?? []) as Array<string>;
+      yield* session.startTurn(prompt1!);
+      yield* session.until(isTerminal);
+      yield* session.startTurn(prompt2!);
+      yield* session.until(isTerminal);
+
+      assert.deepEqual(session.probe.rawWrites, [
+        "\x05\x15",
+        `\x1b[200~${prompt1}\x1b[201~\r`,
+        "\x05\x15",
+        `\x1b[200~${prompt2}\x1b[201~\r`,
+      ]);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("shows Notification hooks as notification rows in the turn", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", { holdAtLabel: "hook:Stop" });
+      yield* session.startTurn("hello spike line one\nline two");
+      yield* session.probe.held;
+      const promptId = "19b5acdc-9204-40ec-a706-57049a5cb047";
+      yield* session.probe.injectHook({
+        name: "Notification",
+        payload: {
+          hook_event_name: "Notification",
+          prompt_id: promptId,
+          notification_type: "elicitation_dialog",
+          message: "Claude needs your input",
+        },
+      });
+      yield* session.probe.injectHook({
+        name: "Notification",
+        payload: {
+          hook_event_name: "Notification",
+          prompt_id: promptId,
+          notification_type: "auth_success",
+          message: "Signed in to Claude",
+        },
+      });
+      yield* session.probe.resume;
+      yield* session.until(isTerminal);
+
+      const notifications = turnItems(session.seen).filter((item) => item.type === "notification");
+      assert.deepEqual(
+        notifications.map((item) => (item.type === "notification" ? item.summary : null)),
+        [ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_INPUT_NOTICE, "Signed in to Claude"],
+      );
+      assert.equal(new Set(notifications.map((item) => item.id)).size, 2);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("ends a turn on a rate-limit StopFailure as a usage limit and re-reads limits", () =>
+    Effect.gen(function* () {
+      const limited = yield* Deferred.make<void>();
+      const initialized = yield* Deferred.make<string>();
+      const session = yield* openScripted("claude_terminal_basic", {
+        holdAtLabel: "hook:Stop",
+        adapter: {
+          onUsageLimited: Deferred.succeed(limited, undefined).pipe(Effect.asVoid),
+          onSessionInit: (cwd) => Deferred.succeed(initialized, cwd).pipe(Effect.asVoid),
+        },
+      });
+      assert.equal(yield* Deferred.await(initialized), WORKTREE);
+      yield* session.startTurn("hello spike line one\nline two");
+      yield* session.probe.held;
+      yield* session.probe.injectHook({
+        name: "StopFailure",
+        payload: {
+          hook_event_name: "StopFailure",
+          prompt_id: "19b5acdc-9204-40ec-a706-57049a5cb047",
+          error: "rate_limit",
+          error_details: "429 Too Many Requests",
+          last_assistant_message: "API Error: Rate limit reached",
+        },
+      });
+      const terminal = yield* session.until(isTerminal);
+      yield* Deferred.await(limited);
+
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "failed");
+      const failure = terminal.type === "turn.terminal" ? terminal.failure : null;
+      assert.equal(failure?.class, "usage_limit");
+      assert.equal(failure?.message, "API Error: Rate limit reached");
+      assert.equal(failure?.code, "rate_limit");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("waits in the terminal for the external CLAUDE.md imports dialog", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", {
+        holdAtLabel: "hook:SessionStart",
+        startupDialog: "external_imports",
+      });
+      yield* session.probe.held;
+      yield* session.until(
+        (event) =>
+          event.type === "provider_session.updated" &&
+          event.providerSession.startupPhase === "terminal_input",
+      );
+      const turn = yield* session.startTurn("hello").pipe(Effect.flip, Effect.forkScoped);
+      yield* settle;
+      yield* TestClock.adjust(Duration.seconds(60));
+      yield* settle;
+      assert.deepEqual(session.probe.writes, []);
+
+      yield* session.probe.exit(1);
+      const error = yield* Fiber.join(turn);
+      assert.include(String(error.cause), "CLAUDE.md imports");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect.each([{ decision: "acceptForSession" }, { decision: "acceptAlways" }] as const)(
+    "sends the CLI's permission suggestions with $decision",
+    ({ decision }) =>
+      Effect.gen(function* () {
+        const session = yield* openScripted("claude_terminal_approval");
+        yield* session.startTurn("SPIKE_WRITE please write a file");
+        const requested = yield* session.until(
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+        );
+        if (requested.type !== "runtime_request.updated") return;
+        yield* session.runtime.respondToRuntimeRequest({
+          requestId: requested.runtimeRequest.id,
+          decision,
+        });
+        yield* session.until(isTerminal);
+
+        assert.deepEqual(session.probe.permissionReplies, [
+          {
+            behavior: "allow",
+            updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }],
+          },
+        ]);
+      }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("asks the CLI to stop when the user cancels an approval", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_approval_deny");
+      yield* session.startTurn("SPIKE_WRITE please write a file");
+      const requested = yield* session.until(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (requested.type !== "runtime_request.updated") return;
+      yield* session.runtime.respondToRuntimeRequest({
+        requestId: requested.runtimeRequest.id,
+        decision: "cancel",
+      });
+      yield* session.until(isTerminal);
+
+      assert.lengthOf(session.probe.permissionReplies, 1);
+      assert.include(session.probe.permissionReplies[0], { behavior: "deny", interrupt: true });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("denies a pending request when its turn ends and cancels its row", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_approval");
+      yield* session.startTurn("SPIKE_WRITE please write a file");
+      const requested = yield* session.until(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (requested.type !== "runtime_request.updated") return;
+      const promptId = "be88eeb2-b1b0-4672-941a-531d426e6d4d";
+      yield* session.probe.injectTranscript({
+        type: "user",
+        uuid: "injected-prompt",
+        promptId,
+        message: { role: "user", content: "SPIKE_WRITE please write a file" },
+      });
+      yield* session.probe.injectTranscript({
+        type: "user",
+        uuid: "injected-interrupt",
+        promptId,
+        message: {
+          role: "user",
+          content: [{ type: "text", text: "[Request interrupted by user for tool use]" }],
+        },
+      });
+      const terminal = yield* session.until(isTerminal);
+
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "interrupted");
+      assert.equal(session.probe.permissionReplies[0]?.behavior, "deny");
+      const reply = session.probe.permissionReplies[0];
+      assert.include(reply?.behavior === "deny" ? (reply.message ?? "") : "", "turn ended");
+      const settled = session.seen.findLast(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.id === requested.runtimeRequest.id,
+      );
+      assert.equal(
+        settled?.type === "runtime_request.updated" ? settled.runtimeRequest.status : null,
+        "cancelled",
+      );
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("cancels the request when the CLI stops waiting for its hook", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_approval");
+      yield* session.startTurn("SPIKE_WRITE please write a file");
+      const requested = yield* session.until(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (requested.type !== "runtime_request.updated") return;
+
+      yield* session.probe.injectHook({
+        name: "PermissionRequestCancelled",
+        payload: { hook_event_name: "PermissionRequest" },
+        requestId: "permission-1",
+      });
+      const cancelled = yield* session.until(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.id === requested.runtimeRequest.id &&
+          event.runtimeRequest.status !== "pending",
+      );
+
+      assert.equal(
+        cancelled.type === "runtime_request.updated" ? cancelled.runtimeRequest.status : null,
+        "cancelled",
+      );
+      assert.deepEqual(session.probe.permissionReplies, []);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "keeps the active turn when the CLI writes a task notification with its own promptId",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* openScripted("claude_terminal_basic", {
+          holdAtLabel: "transcript:assistant",
+        });
+        yield* session.startTurn("hello spike line one\nline two");
+        yield* session.probe.held;
+        yield* session.probe.injectTranscript({
+          type: "user",
+          uuid: "task-notification-1",
+          promptId: "task-prompt-1",
+          origin: { kind: "task-notification" },
+          message: { role: "user", content: "<task-notification>done</task-notification>" },
+        });
+        yield* session.probe.injectTranscript({
+          type: "user",
+          uuid: "task-notification-2",
+          promptId: "task-prompt-2",
+          message: { role: "user", content: "<task-notification>done</task-notification>" },
+        });
+        yield* session.probe.resume;
+        const terminal = yield* session
+          .until(isTerminal)
+          .pipe(Effect.timeoutOption(Duration.seconds(5)));
+
+        assert.equal(
+          terminal._tag === "Some" && terminal.value.type === "turn.terminal"
+            ? terminal.value.status
+            : null,
+          "completed",
+        );
+      }).pipe(Effect.provide(testLayer)),
   );
 });

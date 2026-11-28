@@ -4448,7 +4448,7 @@ export function permissionResultFromDecision(input: {
   };
 }
 
-function toSessionPermissionUpdates(
+export function toSessionPermissionUpdates(
   toolName: string,
   suggestions: ReadonlyArray<PermissionUpdate> | undefined,
 ): Array<PermissionUpdate> {

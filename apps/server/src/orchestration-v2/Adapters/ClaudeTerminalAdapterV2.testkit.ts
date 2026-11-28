@@ -13,6 +13,7 @@ import * as Stream from "effect/Stream";
 
 import type { ClaudeHookEvent, ClaudePermissionDecision } from "./ClaudeTerminalHooks.ts";
 import type { ClaudeTerminalInboundFrame as InboundFrame } from "../testkit/claudeTerminalFixtures.ts";
+import { CLAUDE_TERMINAL_CLEAR_INPUT } from "./ClaudeTerminalAdapterV2.ts";
 import * as ClaudeTerminalRuntime from "./ClaudeTerminalRuntime.ts";
 import {
   type ClaudeTranscriptEntry,
@@ -29,11 +30,18 @@ export {
 export interface ScriptedClaudeTerminalOptions {
   /** Stop releasing before the first inbound frame with this label until `resume`. */
   readonly holdAtLabel?: string;
+  /** Overrides the dialog the fixture's `trusted` metadata implies. */
+  readonly startupDialog?: ClaudeTerminalRuntime.ClaudeTerminalStartupDialog;
+  /** Makes the first launch fail as if the PTY could not start. */
+  readonly launchFails?: boolean;
 }
 
 export interface ScriptedClaudeTerminalProbe {
   readonly launches: ReadonlyArray<ClaudeTerminalRuntime.ClaudeTerminalLaunchInput>;
+  /** Prompt writes; the input-clearing keys before each paste go to `rawWrites` only. */
   readonly writes: ReadonlyArray<string>;
+  /** Every PTY write in order, the clearing keys included. */
+  readonly rawWrites: ReadonlyArray<string>;
   readonly transcriptRequests: ReadonlyArray<ClaudeTerminalRuntime.ClaudeTerminalTranscriptInput>;
   /** Writes that did not match the next expected `pty.write`. */
   readonly unexpectedWrites: ReadonlyArray<string>;
@@ -43,6 +51,10 @@ export interface ScriptedClaudeTerminalProbe {
   /** Succeeds once the release loop stops at `holdAtLabel`. */
   readonly held: Effect.Effect<void>;
   readonly resume: Effect.Effect<void>;
+  /** Delivers a hook event now, outside the recording (for example a cancelled request). */
+  readonly injectHook: (event: ClaudeHookEvent) => Effect.Effect<void>;
+  /** Appends a session JSONL line now, outside the recording. */
+  readonly injectTranscript: (line: Record<string, unknown>) => Effect.Effect<void>;
   /** Ends the latest PTY as if the `claude` process exited. */
   readonly exit: (exitCode: number) => Effect.Effect<void>;
   /** Inbound and expected frames not yet consumed. */
@@ -51,11 +63,13 @@ export interface ScriptedClaudeTerminalProbe {
 
 export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTerminalRuntime")(
   function* (transcript: ProviderReplayTranscript, options: ScriptedClaudeTerminalOptions = {}) {
-    const trusted = transcript.metadata?.["trusted"] !== false;
+    const startupDialog =
+      options.startupDialog ?? (transcript.metadata?.["trusted"] === false ? "trust" : undefined);
     const nativeSessionId = String(transcript.metadata?.["nativeSessionId"] ?? "");
     const cursor = yield* Ref.make(0);
     const launches: Array<ClaudeTerminalRuntime.ClaudeTerminalLaunchInput> = [];
     const writes: Array<string> = [];
+    const rawWrites: Array<string> = [];
     const transcriptRequests: Array<ClaudeTerminalRuntime.ClaudeTerminalTranscriptInput> = [];
     const unexpectedWrites: Array<string> = [];
     const permissionReplies: Array<ClaudePermissionDecision> = [];
@@ -120,6 +134,11 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
           const scope = yield* Effect.scope;
           const first = launches.length === 0;
           launches.push(input);
+          if (first && options.launchFails === true) {
+            return yield* new ClaudeTerminalRuntime.ClaudeTerminalLaunchError({
+              detail: "Could not start the claude CLI.",
+            });
+          }
           const processExit = first
             ? exited
             : yield* Deferred.make<{ readonly exitCode: number }>();
@@ -136,6 +155,8 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
             pid: 4200 + launches.length,
             write: (data: string) =>
               Effect.gen(function* () {
+                rawWrites.push(data);
+                if (data === CLAUDE_TERMINAL_CLEAR_INPUT) return;
                 writes.push(data);
                 const index = yield* Ref.get(cursor);
                 const entry = transcript.entries[index];
@@ -177,18 +198,25 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
           settingsFiles.push({ path, contents });
           return path;
         }),
-      isWorkspaceTrusted: () => Effect.succeed(trusted),
+      startupDialog: () => Effect.succeed(startupDialog),
     };
 
     const probe: ScriptedClaudeTerminalProbe = {
       launches,
       writes,
+      rawWrites,
       transcriptRequests,
       unexpectedWrites,
       permissionReplies,
       settingsFiles,
       held: Deferred.await(held),
       resume: Deferred.succeed(resumed, undefined).pipe(Effect.asVoid),
+      injectHook: (event) => Queue.offer(hookEvents, event).pipe(Effect.asVoid),
+      injectTranscript: (line) =>
+        Queue.offerAll(
+          transcriptEntries,
+          decodeClaudeTranscriptLines(transcriptLine(line), "").entries,
+        ).pipe(Effect.asVoid),
       exit: (exitCode) =>
         Effect.suspend(() => Deferred.succeed(exited, { exitCode })).pipe(Effect.asVoid),
       remaining: Ref.get(cursor).pipe(Effect.map((index) => transcript.entries.slice(index))),

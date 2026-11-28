@@ -29,7 +29,9 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import type { PermissionUpdate } from "@anthropic-ai/claude-agent-sdk";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -45,13 +47,19 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import * as ServerConfig from "../../config.ts";
 import {
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
 } from "../../provider/Drivers/ClaudeHome.ts";
 import { resolveClaudeSdkExecutablePath } from "../../provider/Drivers/ClaudeExecutable.ts";
-import { ClaudeProviderCapabilitiesV2 } from "./ClaudeAdapterV2.ts";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  type ClaudeModelCatalog,
+  scopeClaudeModelCatalog,
+} from "../../provider/ClaudeModelCatalog.ts";
+import { ClaudeProviderCapabilitiesV2, toSessionPermissionUpdates } from "./ClaudeAdapterV2.ts";
 import {
   type ClaudeNativeToolInput,
   type ClaudeNativeToolOutput,
@@ -86,6 +94,18 @@ export const CLAUDE_TERMINAL_SUBMIT_WAIT = Duration.seconds(30);
 export const CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT = Duration.seconds(5);
 // Stop can reach the hook before the last JSONL lines; fs.watch on Windows may miss that write.
 const STOP_TAIL_RETRIES = [100, 300, 1000, 2000, 4000].map((millis) => Duration.millis(millis));
+/** Ctrl+E then Ctrl+U: clears a draft typed in the TUI so a pasted prompt is not appended to it. */
+export const CLAUDE_TERMINAL_CLEAR_INPUT = "\x05\x15";
+export const CLAUDE_TERMINAL_INPUT_NOTICE = "Claude is waiting for input in the terminal.";
+// Notifications that mean the TUI shows something only the Terminal view can answer.
+const TERMINAL_INPUT_NOTIFICATIONS: ReadonlySet<string> = new Set([
+  "permission_prompt",
+  "elicitation_dialog",
+  "agent_needs_input",
+]);
+// User lines the CLI writes for itself; they carry their own promptId but start no turn.
+const NON_PROMPT_TEXT =
+  /^\s*<(?:task-notification|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|system-reminder|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 const DECLINE_MESSAGE = "The user declined this in T3 Code.";
 const TURN_ENDED_MESSAGE = "The turn ended in T3 Code before this was answered.";
 const NOT_SUBMITTED_MESSAGE =
@@ -154,6 +174,16 @@ export interface ClaudeTerminalAdapterV2Options {
   readonly environment: NodeJS.ProcessEnv;
   readonly attachmentsDir: string;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
+  /** The SDK adapter's model routing, so `--model` names an id Claude Code's backend accepts. */
+  readonly routeModelCatalog?: (
+    catalog: ClaudeModelCatalog,
+    cwd: string | null,
+  ) => Effect.Effect<ClaudeModelCatalog>;
+  /** Called with the launch cwd on each process's first SessionStart. */
+  readonly onSessionInit?: (cwd: string) => Effect.Effect<void>;
+  /** Called when a turn stops on a usage limit; hooks carry no limit windows, so it re-reads them. */
+  readonly onUsageLimited?: Effect.Effect<void>;
 }
 
 // A Claude Code session that launched T3 exports these; a child that inherits them acts as part
@@ -222,6 +252,7 @@ interface ActiveTurn {
   lastPreToolUse: string | undefined;
   stopMessage: string | undefined;
   lastText: string | undefined;
+  notifications: number;
 }
 
 /** A prompt typed in the TUI before T3 Code started a run for it. */
@@ -233,6 +264,8 @@ interface Wake {
 
 interface PendingRequest {
   readonly hookRequestId: string;
+  readonly toolName: string;
+  readonly suggestions: ReadonlyArray<PermissionUpdate>;
   request: OrchestrationV2RuntimeRequest;
   node: OrchestrationV2ExecutionNode;
   item: Extract<OrchestrationV2TurnItem, { readonly type: "approval_request" }>;
@@ -245,7 +278,9 @@ interface Launch {
   readonly process: ClaudeTerminalRuntime.ClaudeTerminalProcess;
   readonly poke: Effect.Effect<void>;
   readonly respond: ClaudeTerminalRuntime.ClaudeTerminalHookSession["respond"];
-  readonly trusted: boolean;
+  readonly dialog: ClaudeTerminalRuntime.ClaudeTerminalStartupDialog | undefined;
+  /** SessionStart already reached this process. */
+  initialized: boolean;
   /** Settles on SessionStart; fails when this process exits or is replaced first. */
   readonly ready: Deferred.Deferred<void, string>;
   readonly nativeId: string;
@@ -259,13 +294,44 @@ interface Launch {
 interface LaunchSettings {
   readonly permissionMode: string;
   readonly model: string;
+  readonly effort: string | undefined;
+  readonly promptEffort: string | undefined;
+  /** Claude Code settings the selection sets, as the `--settings` keys the SDK applies live. */
+  readonly settings: Readonly<Record<string, unknown>>;
   readonly cwd: string;
 }
 
 const sameLaunchSettings = (left: LaunchSettings, right: LaunchSettings) =>
   left.permissionMode === right.permissionMode &&
   left.model === right.model &&
+  left.effort === right.effort &&
+  JSON.stringify(left.settings) === JSON.stringify(right.settings) &&
   left.cwd === right.cwd;
+
+const isPermissionUpdate = (value: unknown): value is PermissionUpdate =>
+  isRecord(value) && typeof value["type"] === "string";
+
+const textOf = (content: unknown): string | undefined => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const first = content.find((block) => isRecord(block) && block["type"] === "text");
+  return isRecord(first) && typeof first["text"] === "string" ? first["text"] : undefined;
+};
+
+/** A user line that starts a new prompt, not a notice the CLI wrote mid-turn with its own id. */
+const isPromptEntry = (entry: ClaudeTranscriptEntry) => {
+  if (entry.type !== "user" || entry.promptId === undefined) return false;
+  const origin = entry.line["origin"];
+  if (isRecord(origin) && typeof origin["kind"] === "string" && origin["kind"] !== "human") {
+    return false;
+  }
+  const text = textOf(entry.content);
+  return (
+    text !== undefined &&
+    !NON_PROMPT_TEXT.test(text) &&
+    mapTranscriptEntry(entry).some((block) => block.kind === "user_text")
+  );
+};
 
 export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV2")(function* (
   options: ClaudeTerminalAdapterV2Options,
@@ -276,6 +342,10 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
   const path = yield* Path.Path;
   const homeDirectory = yield* HostProcess.HomeDirectory;
   const idAllocator = options.idAllocator;
+  const loadModelCatalog = (
+    options.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
+  ).pipe(Effect.map((catalog) => scopeClaudeModelCatalog(catalog, options.settings.customModels)));
+  const routeModelCatalog = options.routeModelCatalog ?? Effect.succeed;
 
   const homePath = options.settings.homePath.trim();
   const configDir =
@@ -338,7 +408,6 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         cwd,
         model: input.modelSelection.model,
         capabilities: ClaudeTerminalProviderCapabilitiesV2,
-        interactiveTerminal: { terminalId: ClaudeTerminalRuntime.CLAUDE_PROVIDER_TERMINAL_ID },
         createdAt: now,
         updatedAt: now,
         lastError: null,
@@ -380,6 +449,21 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           status,
           ...(startupPhase === undefined ? {} : { startupPhase }),
           lastError,
+          updatedAt: yield* DateTime.now,
+        };
+        yield* emit({
+          type: "provider_session.updated",
+          driver: CLAUDE_PROVIDER,
+          providerSession: session,
+        });
+      });
+
+      // A client that attaches before the PTY exists would be refused, so the id waits for it.
+      const announceTerminal = Effect.fnUntraced(function* () {
+        if (session.interactiveTerminal !== undefined) return;
+        session = {
+          ...session,
+          interactiveTerminal: { terminalId: ClaudeTerminalRuntime.CLAUDE_PROVIDER_TERMINAL_ID },
           updatedAt: yield* DateTime.now,
         };
         yield* emit({
@@ -634,8 +718,11 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         const nodeId = idAllocator.derive.approvalNode({ requestId });
         const kind = providerRequestKindFromClaudeTool(toolName);
         const ref = nativeRef(toolUseId ?? event.requestId);
+        const suggestions = event.payload["permission_suggestions"];
         const entry: PendingRequest = {
           hookRequestId: event.requestId,
+          toolName,
+          suggestions: Array.isArray(suggestions) ? suggestions.filter(isPermissionUpdate) : [],
           turn,
           request: {
             id: requestId,
@@ -689,6 +776,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         status: "completed" | "interrupted" | "failed",
         failureMessage?: string,
         failureClass?: "usage_limit" | "provider_error" | "transport_error",
+        failureCode?: string,
       ) {
         if (active !== turn) return;
         active = undefined;
@@ -723,6 +811,8 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           const failure = makeProviderFailure({
             message: failureMessage ?? "Claude turn failed.",
             class: failureClass ?? "provider_error",
+            ...(failureCode === undefined ? {} : { code: failureCode }),
+            ...(failureClass === "usage_limit" ? { retryable: true } : {}),
           });
           const ordinal = turn.nextOrdinal++;
           yield* emit({
@@ -814,11 +904,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
       });
 
       const onTranscript = Effect.fnUntraced(function* (entry: ClaudeTranscriptEntry) {
-        if (
-          entry.type === "user" &&
-          entry.promptId !== undefined &&
-          mapTranscriptEntry(entry).some((block) => block.kind === "user_text")
-        ) {
+        if (entry.type === "user" && entry.promptId !== undefined && isPromptEntry(entry)) {
           segment = entry.promptId;
           for (const key of segments.keys()) {
             if (key !== segment && key !== active?.promptId && key !== wake?.promptId) {
@@ -833,9 +919,45 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         if (active?.promptId === segment) yield* flushSegment(active);
       });
 
+      const publishNotification = Effect.fnUntraced(function* (
+        turn: ActiveTurn,
+        payload: Record<string, unknown>,
+      ) {
+        const kind = stringField(payload, "notification_type") ?? "";
+        const waitsInTerminal = TERMINAL_INPUT_NOTIFICATIONS.has(kind);
+        const ownRequest = [...pending.values()].some((entry) => entry.turn === turn);
+        // T3 already shows the approval this notification is about.
+        if (kind === "permission_prompt" && ownRequest) return;
+        const summary = waitsInTerminal
+          ? CLAUDE_TERMINAL_INPUT_NOTICE
+          : (stringField(payload, "message")?.trim() ?? "");
+        if (summary.length === 0) return;
+        const time = yield* DateTime.now;
+        turn.notifications += 1;
+        const key = `notification:${turn.notifications}`;
+        yield* emit({
+          type: "turn_item.updated",
+          driver: CLAUDE_PROVIDER,
+          turnItem: {
+            ...baseItem(turn, key, time),
+            nodeId: turn.input.rootNodeId,
+            nativeItemRef: nativeRef(key, "weak"),
+            status: "completed",
+            title: stringField(payload, "title") ?? null,
+            completedAt: time,
+            type: "notification",
+            source: { kind: "system" },
+            outcome: "updated",
+            summary,
+          },
+        });
+      });
+
       const applyHook = Effect.fnUntraced(function* (turn: ActiveTurn, event: ClaudeHookEvent) {
         const payload = event.payload;
         switch (event.name) {
+          case "Notification":
+            return yield* publishNotification(turn, payload);
           case "PreToolUse": {
             const toolUseId = stringField(payload, "tool_use_id");
             if (toolUseId === undefined) return;
@@ -875,14 +997,23 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             return;
           }
           case "StopFailure": {
+            const error = stringField(payload, "error");
             const detail =
-              stringField(payload, "error") ?? stringField(payload, "message") ?? undefined;
-            const limited = USAGE_LIMIT_PATTERN.test(jsonArgument(payload));
+              stringField(payload, "last_assistant_message") ??
+              stringField(payload, "error_details") ??
+              error;
+            const limited =
+              error === "rate_limit" ||
+              (error === undefined && USAGE_LIMIT_PATTERN.test(jsonArgument(payload)));
+            if (limited && options.onUsageLimited && launch) {
+              yield* options.onUsageLimited.pipe(Effect.forkIn(launch.scope));
+            }
             return yield* finish(
               turn,
               "failed",
               detail,
               limited ? "usage_limit" : "provider_error",
+              error,
             );
           }
         }
@@ -891,10 +1022,20 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
       const onHook = Effect.fnUntraced(function* (event: ClaudeHookEvent) {
         const promptId = stringField(event.payload, "prompt_id");
         switch (event.name) {
-          case "SessionStart":
-            if (launch) yield* Deferred.succeed(launch.ready, undefined);
+          case "SessionStart": {
+            const current = launch;
+            if (current) yield* Deferred.succeed(current.ready, undefined);
             yield* updateSession(active ? "running" : "ready", { startupPhase: undefined });
+            if (current && !current.initialized) {
+              current.initialized = true;
+              if (options.onSessionInit) {
+                yield* options
+                  .onSessionInit(current.settings.cwd)
+                  .pipe(Effect.forkIn(current.scope));
+              }
+            }
             return;
+          }
           case "UserPromptSubmit": {
             if (promptId === undefined) return;
             if (launch) launch.hasConversation = true;
@@ -928,7 +1069,6 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           }
           case "PostToolUse":
           case "PostToolUseFailure":
-          case "Notification":
             return;
         }
         const owner =
@@ -951,13 +1091,29 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         yield* Queue.end(events);
       });
 
-      const launchSettingsFor = (
+      const launchSettingsFor = Effect.fnUntraced(function* (
         selection: ProviderAdapter.ProviderAdapterV2OpenSessionInput["modelSelection"],
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
-      ): LaunchSettings => ({
-        permissionMode: permissionModeForClaudeRuntimePolicy(runtimePolicy),
-        model: selection.model.trim(),
-        cwd: runtimePolicy.cwd ?? homeDirectory,
+      ) {
+        const cwd = runtimePolicy.cwd ?? homeDirectory;
+        const catalog = yield* routeModelCatalog(yield* loadModelCatalog, cwd);
+        const compiled = compileClaudeModelSelection(selection, catalog);
+        // A custom model named like an alias would otherwise be expanded by Claude Code.
+        const aliasEnv =
+          compiled.pinnedAlias === undefined
+            ? undefined
+            : {
+                [`ANTHROPIC_DEFAULT_${compiled.pinnedAlias.toUpperCase()}_MODEL`]:
+                  compiled.pinnedAlias,
+              };
+        return {
+          permissionMode: permissionModeForClaudeRuntimePolicy(runtimePolicy),
+          model: compiled.apiModelId.trim(),
+          effort: compiled.effort,
+          promptEffort: compiled.promptEffort,
+          settings: { ...compiled.settings, ...(aliasEnv === undefined ? {} : { env: aliasEnv }) },
+          cwd,
+        } satisfies LaunchSettings;
       });
 
       const stopProcess = Effect.fnUntraced(function* () {
@@ -981,18 +1137,30 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         const owner = ++generation;
         stopped = false;
         const ready = yield* Deferred.make<void, string>();
-        const settings = launchSettingsFor(selection, runtimePolicy);
+        const settings = yield* launchSettingsFor(selection, runtimePolicy);
         const cwd = settings.cwd;
         session = { ...session, cwd, model: selection.model };
         const launchScope = yield* Scope.fork(scope);
         const inLaunch = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) =>
           effect.pipe(Effect.provideService(Scope.Scope, launchScope));
-        const hooks = yield* inLaunch(runtimeSeam.hooks(`${options.instanceId}:${nativeId}`));
+        const failLaunch = (cause: ClaudeTerminalRuntime.ClaudeTerminalLaunchError) =>
+          Scope.close(launchScope, Exit.void).pipe(
+            Effect.andThen(
+              updateSession("error", { startupPhase: undefined, lastError: cause.detail }),
+            ),
+            Effect.andThen(Effect.fail(protocolError(cause.detail, cause))),
+          );
+        const hooks = yield* inLaunch(runtimeSeam.hooks(`${options.instanceId}:${nativeId}`)).pipe(
+          Effect.catch(failLaunch),
+        );
         const settingsPath = yield* inLaunch(
           runtimeSeam.writeSettings(
-            jsonArgument(buildClaudeHookSettings(hooks.endpoint, hooks.sessionStartBridge)),
+            jsonArgument({
+              ...settings.settings,
+              ...buildClaudeHookSettings(hooks.endpoint, hooks.sessionStartBridge),
+            }),
           ),
-        ).pipe(Effect.mapError((cause) => protocolError(cause.detail, cause)));
+        ).pipe(Effect.catch(failLaunch));
         const extraDirs = [options.attachmentsDir, ...(runtimePolicy.workspace?.extraRoots ?? [])];
         const args = [
           ...command.prefix,
@@ -1002,12 +1170,15 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           settingsPath,
           "--permission-mode",
           settings.permissionMode,
-          ...(selection.model.trim().length > 0 ? ["--model", selection.model] : []),
+          ...(settings.model.length > 0 ? ["--model", settings.model] : []),
+          ...(settings.effort === undefined ? [] : ["--effort", settings.effort]),
           ...extraDirs.flatMap((dir) => ["--add-dir", dir]),
           ...tokenizeCliArgs(options.settings.launchArgs),
         ];
-        const trusted = yield* runtimeSeam.isWorkspaceTrusted({ cwd, claudeJsonPath });
-        yield* updateSession("starting", { startupPhase: trusted ? "launch" : "terminal_input" });
+        const dialog = yield* runtimeSeam.startupDialog({ cwd, claudeJsonPath });
+        yield* updateSession("starting", {
+          startupPhase: dialog === undefined ? "launch" : "terminal_input",
+        });
         const transcript = yield* inLaunch(
           runtimeSeam.transcript({
             sessionId: nativeId,
@@ -1023,23 +1194,16 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             args,
             env: { ...baseEnvironment, [CLAUDE_HOOK_TOKEN_ENV]: hooks.token },
           }),
-        ).pipe(
-          Effect.mapError((cause) => protocolError(cause.detail, cause)),
-          Effect.tapError((error) =>
-            Scope.close(launchScope, Exit.void).pipe(
-              Effect.andThen(
-                updateSession("error", { startupPhase: undefined, lastError: error.detail }),
-              ),
-            ),
-          ),
-        );
+        ).pipe(Effect.catch(failLaunch));
+        yield* announceTerminal();
         launch = {
           generation: owner,
           scope: launchScope,
           process: claude,
           poke: transcript.poke,
           respond: hooks.respond,
-          trusted,
+          dialog,
+          initialized: false,
           ready,
           nativeId,
           threadId,
@@ -1141,13 +1305,18 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
 
       const prompt = Effect.fnUntraced(function* (
         message: ProviderAdapter.ProviderAdapterV2TurnMessage,
+        promptEffort: string | undefined,
       ) {
-        const text = yield* providerMessageTextWithAttachmentPaths({
+        const withAttachments = yield* providerMessageTextWithAttachmentPaths({
           text: message.text,
           attachments: message.attachments,
           resolveAttachmentPath: (attachment) =>
             resolveAttachmentPath({ attachmentsDir: options.attachmentsDir, attachment }),
         });
+        const text =
+          promptEffort === undefined
+            ? withAttachments
+            : applyClaudePromptEffortPrefix(withAttachments, promptEffort);
         return `${TERMINAL_BRACKETED_PASTE_START}${text}${TERMINAL_BRACKETED_PASTE_END}\r`;
       });
 
@@ -1159,7 +1328,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         if (
           sameLaunchSettings(
             current.settings,
-            launchSettingsFor(turnInput.modelSelection, turnInput.runtimePolicy),
+            yield* launchSettingsFor(turnInput.modelSelection, turnInput.runtimePolicy),
           )
         ) {
           return;
@@ -1247,13 +1416,16 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             const waiting = Deferred.await(current.ready).pipe(
               Effect.mapError((reason) =>
                 protocolError(
-                  current.trusted
-                    ? `The claude process ${reason} before it was ready.`
-                    : `The claude process ${reason} while it waited for you to trust this folder. Open the Terminal view and choose to trust it.`,
+                  current.dialog === "trust"
+                    ? `The claude process ${reason} while it waited for you to trust this folder. Open the Terminal view and choose to trust it.`
+                    : current.dialog === "external_imports"
+                      ? `The claude process ${reason} while it asked about CLAUDE.md imports from outside this folder. Open the Terminal view and answer it.`
+                      : `The claude process ${reason} before it was ready.`,
                 ),
               ),
             );
-            yield* current.trusted
+            // A dialog waits for the person, so only an unattended start has a deadline.
+            yield* current.dialog === undefined
               ? waiting.pipe(Effect.timeoutOption(READY_WAIT), Effect.asVoid)
               : waiting;
           }
@@ -1300,6 +1472,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
               lastPreToolUse: undefined,
               stopMessage: undefined,
               lastText: undefined,
+              notifications: 0,
             };
             active = turn;
             yield* emit({
@@ -1326,7 +1499,9 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
               }
               return yield* flushSegment(turn);
             }
-            yield* current.process.write(yield* prompt(turnInput.message));
+            const pasted = yield* prompt(turnInput.message, current.settings.promptEffort);
+            yield* current.process.write(CLAUDE_TERMINAL_CLEAR_INPUT);
+            yield* current.process.write(pasted);
             yield* watchSubmit(turn).pipe(Effect.forkIn(current.scope));
           }),
         );
@@ -1377,11 +1552,33 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         const decision = args.decision ?? "decline";
         const allow =
           decision === "accept" || decision === "acceptForSession" || decision === "acceptAlways";
+        const updatedPermissions =
+          decision === "acceptForSession"
+            ? toSessionPermissionUpdates(entry.toolName, entry.suggestions)
+            : decision === "acceptAlways"
+              ? entry.suggestions.length > 0
+                ? entry.suggestions
+                : [
+                    {
+                      type: "addRules" as const,
+                      rules: [{ toolName: entry.toolName }],
+                      behavior: "allow" as const,
+                      destination: "localSettings" as const,
+                    },
+                  ]
+              : undefined;
         yield* current.respond(
           entry.hookRequestId,
           allow
-            ? { behavior: "allow" }
-            : { behavior: "deny", message: args.feedback ?? DECLINE_MESSAGE },
+            ? {
+                behavior: "allow",
+                ...(updatedPermissions === undefined ? {} : { updatedPermissions }),
+              }
+            : {
+                behavior: "deny",
+                message: args.feedback ?? DECLINE_MESSAGE,
+                ...(decision === "cancel" ? { interrupt: true } : {}),
+              },
         );
         yield* settleRequest(entry, "resolved", decision);
       });
@@ -1510,8 +1707,16 @@ export type ClaudeTerminalAdapterV2DriverEnv =
   | SecureRandom.SecureRandom
   | ServerConfig.ServerConfig;
 
+export type ClaudeTerminalAdapterV2DriverOptions = Pick<
+  ClaudeTerminalAdapterV2Options,
+  "modelCatalog" | "routeModelCatalog" | "onSessionInit" | "onUsageLimited"
+>;
+
 export const createClaudeTerminalAdapterV2 = Effect.fn("ClaudeTerminalAdapterV2Driver.create")(
-  function* (input: ProviderAdapterDriverCreateInput<ClaudeSettings>) {
+  function* (
+    input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
+    driverOptions: ClaudeTerminalAdapterV2DriverOptions,
+  ) {
     const { instanceId, environment, enabled, config } = input;
     const serverConfig = yield* ServerConfig.ServerConfig;
     const baseEnvironment = yield* mergeClaudeProcessEnvironment(
@@ -1521,6 +1726,7 @@ export const createClaudeTerminalAdapterV2 = Effect.fn("ClaudeTerminalAdapterV2D
     );
     const claudeEnvironment = yield* makeClaudeEnvironment(config, baseEnvironment);
     return yield* makeClaudeTerminalAdapterV2({
+      ...driverOptions,
       instanceId,
       settings: { ...config, enabled },
       environment: claudeEnvironment,
@@ -1528,7 +1734,7 @@ export const createClaudeTerminalAdapterV2 = Effect.fn("ClaudeTerminalAdapterV2D
       idAllocator: yield* IdAllocator.IdAllocatorV2,
     });
   },
-  (effect, input) =>
+  (effect, input, _driverOptions) =>
     effect.pipe(
       Effect.mapError(
         (cause) =>

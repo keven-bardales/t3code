@@ -186,7 +186,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const adapterInput = { instanceId, displayName, accentColor, environment, enabled, config };
     const orchestrationAdapter = yield* (
       config.launchMode === "terminal"
-        ? createClaudeTerminalAdapterV2(adapterInput)
+        ? createClaudeTerminalAdapterV2(adapterInput, {
+            onUsageLimited: Effect.suspend(() =>
+              (snapshot.refreshUsage ?? Effect.void).pipe(Effect.ignore),
+            ),
+            onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
+            modelCatalog,
+            routeModelCatalog: (catalog, cwd) => modelRoutes.route(catalog, cwd),
+          })
         : createClaudeAdapterV2(adapterInput, {
             scopedLimitNames,
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),

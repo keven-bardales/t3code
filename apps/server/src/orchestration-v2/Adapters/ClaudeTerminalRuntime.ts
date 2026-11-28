@@ -41,8 +41,11 @@ export interface ClaudeTerminalTranscriptInput {
 
 export interface ClaudeTerminalHookSession extends ClaudeTerminalHooks.ClaudeHookSession {
   /** Present when SessionStart can reach the endpoint through the command-hook bridge. */
-  readonly sessionStartBridge?: { readonly command: ReadonlyArray<string> };
+  readonly sessionStartBridge?: ClaudeTerminalHooks.ClaudeSessionStartBridge;
 }
+
+/** A dialog the CLI shows before its first prompt, which only the Terminal view can answer. */
+export type ClaudeTerminalStartupDialog = "trust" | "external_imports";
 
 export class ClaudeTerminalLaunchError extends Schema.TaggedError<ClaudeTerminalLaunchError>()(
   "ClaudeTerminalLaunchError",
@@ -59,7 +62,7 @@ export interface ClaudeTerminalRuntimeShape {
   ) => Effect.Effect<ClaudeTerminalProcess, ClaudeTerminalLaunchError, Scope.Scope>;
   readonly hooks: (
     sessionKey: string,
-  ) => Effect.Effect<ClaudeTerminalHookSession, never, Scope.Scope>;
+  ) => Effect.Effect<ClaudeTerminalHookSession, ClaudeTerminalLaunchError, Scope.Scope>;
   readonly transcript: (
     input: ClaudeTerminalTranscriptInput,
   ) => Effect.Effect<ClaudeTranscriptTail, never, Scope.Scope>;
@@ -67,11 +70,11 @@ export interface ClaudeTerminalRuntimeShape {
   readonly writeSettings: (
     contents: string,
   ) => Effect.Effect<string, ClaudeTerminalLaunchError, Scope.Scope>;
-  /** Whether the CLI will skip its "trust this folder" dialog for `cwd`. */
-  readonly isWorkspaceTrusted: (input: {
+  /** The dialog the CLI will open in `cwd` before it takes a prompt, if any. */
+  readonly startupDialog: (input: {
     readonly cwd: string;
     readonly claudeJsonPath: string;
-  }) => Effect.Effect<boolean>;
+  }) => Effect.Effect<ClaudeTerminalStartupDialog | undefined>;
 }
 
 const unavailable = (): ClaudeTerminalRuntimeShape => {
@@ -80,10 +83,10 @@ const unavailable = (): ClaudeTerminalRuntimeShape => {
   });
   return {
     launch: () => Effect.fail(missing),
-    hooks: () => Effect.die(missing),
+    hooks: () => Effect.fail(missing),
     transcript: () => Effect.die(missing),
     writeSettings: () => Effect.fail(missing),
-    isWorkspaceTrusted: () => Effect.succeed(true),
+    startupDialog: () => Effect.undefined,
   };
 };
 
@@ -104,16 +107,64 @@ const parseJson = (raw: string): unknown => {
   }
 };
 
-const trustAccepted = (claudeJson: string, cwd: string) => {
+const projectEntry = (claudeJson: string, cwd: string) => {
   const parsed = parseJson(claudeJson);
   const projects = isRecord(parsed) ? parsed["projects"] : undefined;
-  if (!isRecord(projects)) return false;
+  if (!isRecord(projects)) return undefined;
   // The CLI keys projects by cwd with forward slashes, also on Windows.
-  return [cwd, cwd.replaceAll("\\", "/")].some((key) => {
+  for (const key of [cwd, cwd.replaceAll("\\", "/")]) {
     const project = projects[key];
-    return isRecord(project) && project["hasTrustDialogAccepted"] === true;
-  });
+    if (isRecord(project)) return project;
+  }
+  return undefined;
 };
+
+const PROJECT_MEMORY_FILES = ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"];
+// `@path` imports outside code spans; the CLI ignores them inside code.
+const IMPORT_PATTERN = /(?:^|\s)@([^\s`]+)/g;
+const CODE_PATTERN = /```[\s\S]*?```|`[^`\n]*`/g;
+
+/** Import targets of a memory file, unresolved, in the order they appear. */
+export const claudeMemoryImports = (text: string): ReadonlyArray<string> =>
+  Array.from(text.replace(CODE_PATTERN, " ").matchAll(IMPORT_PATTERN), (match) => match[1] ?? "");
+
+/**
+ * The dialog the CLI opens in `cwd` before its first prompt: folder trust, then (once per project)
+ * approval of CLAUDE.md imports from outside the project.
+ */
+export const readClaudeStartupDialog = Effect.fn("ClaudeTerminalRuntime.readStartupDialog")(
+  function* (input: {
+    readonly cwd: string;
+    readonly claudeJsonPath: string;
+    readonly homeDirectory: string;
+  }) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const read = (file: string) =>
+      fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+    const project = projectEntry(yield* read(input.claudeJsonPath), input.cwd);
+    if (project?.["hasTrustDialogAccepted"] !== true) return "trust" as const;
+    if (
+      project["hasClaudeMdExternalIncludesApproved"] === true ||
+      project["hasClaudeMdExternalIncludesWarningShown"] === true
+    ) {
+      return undefined;
+    }
+    for (const name of PROJECT_MEMORY_FILES) {
+      const file = path.join(input.cwd, name);
+      for (const target of claudeMemoryImports(yield* read(file))) {
+        const resolved = target.startsWith("~")
+          ? path.join(input.homeDirectory, target.slice(1))
+          : path.resolve(path.dirname(file), target);
+        const relative = path.relative(input.cwd, resolved);
+        if (relative.startsWith("..") || path.isAbsolute(relative)) {
+          return "external_imports" as const;
+        }
+      }
+    }
+    return undefined;
+  },
+);
 
 export const layer = Layer.effect(
   ClaudeTerminalRuntime,
@@ -128,11 +179,15 @@ export const layer = Layer.effect(
         new URL(import.meta.url.endsWith(".ts") ? "../../bin.ts" : "./bin.mjs", import.meta.url),
       )
       .pipe(Effect.orDie);
-    const bridgeCommand = claudeHookBridgeCommand({
-      executablePath: yield* HostProcess.ExecutablePath,
-      isExecutable: yield* HostProcess.IsExecutable,
-      entryPath: bridgeEntry,
-    });
+    const bridge: ClaudeTerminalHooks.ClaudeSessionStartBridge = {
+      command: claudeHookBridgeCommand({
+        executablePath: yield* HostProcess.ExecutablePath,
+        isExecutable: yield* HostProcess.IsExecutable,
+        entryPath: bridgeEntry,
+      }),
+      platform: yield* HostProcess.Platform,
+    };
+    const homeDirectory = yield* HostProcess.HomeDirectory;
 
     const launch = Effect.fn("ClaudeTerminalRuntime.launch")(function* (
       input: ClaudeTerminalLaunchInput,
@@ -184,11 +239,14 @@ export const layer = Layer.effect(
     });
 
     const issueHooks = Effect.fn("ClaudeTerminalRuntime.hooks")(function* (sessionKey: string) {
-      const session = yield* hooks.issue(sessionKey);
-      return {
-        ...session,
-        sessionStartBridge: { command: bridgeCommand },
-      } satisfies ClaudeTerminalHookSession;
+      const session = yield* hooks
+        .issue(sessionKey)
+        .pipe(
+          Effect.mapError(
+            (cause) => new ClaudeTerminalLaunchError({ detail: cause.message, cause }),
+          ),
+        );
+      return { ...session, sessionStartBridge: bridge } satisfies ClaudeTerminalHookSession;
     });
 
     const transcript = (input: ClaudeTerminalTranscriptInput) =>
@@ -215,21 +273,18 @@ export const layer = Layer.effect(
       ),
     );
 
-    const isWorkspaceTrusted = Effect.fn("ClaudeTerminalRuntime.isWorkspaceTrusted")(
-      function* (input: { readonly cwd: string; readonly claudeJsonPath: string }) {
-        const raw = yield* fileSystem
-          .readFileString(input.claudeJsonPath)
-          .pipe(Effect.orElseSucceed(() => ""));
-        return trustAccepted(raw, input.cwd);
-      },
-    );
+    const startupDialog = (input: { readonly cwd: string; readonly claudeJsonPath: string }) =>
+      readClaudeStartupDialog({ ...input, homeDirectory }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
 
     return {
       launch,
       hooks: issueHooks,
       transcript,
       writeSettings,
-      isWorkspaceTrusted,
+      startupDialog,
     } satisfies ClaudeTerminalRuntimeShape;
   }),
 );

@@ -38,7 +38,10 @@ export interface ScriptedClaudeTerminalOptions {
 
 export interface ScriptedClaudeTerminalProbe {
   readonly launches: ReadonlyArray<ClaudeTerminalRuntime.ClaudeTerminalLaunchInput>;
-  /** Prompt writes; the input-clearing keys before each paste go to `rawWrites` only. */
+  /**
+   * Prompt writes, a paste joined with the Enter typed after it; the input-clearing keys before
+   * each paste go to `rawWrites` only.
+   */
   readonly writes: ReadonlyArray<string>;
   /** Every PTY write in order, the clearing keys included. */
   readonly rawWrites: ReadonlyArray<string>;
@@ -83,6 +86,7 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
     let exited = yield* Deferred.make<{ readonly exitCode: number }>();
     const releasing = yield* Semaphore.make(1);
     let permissionCount = 0;
+    let partial = "";
     let holdLabel = options.holdAtLabel;
 
     const emitInbound = Effect.fnUntraced(function* (frame: InboundFrame) {
@@ -157,15 +161,26 @@ export const makeScriptedClaudeTerminalRuntime = Effect.fn("makeScriptedClaudeTe
               Effect.gen(function* () {
                 rawWrites.push(data);
                 if (data === CLAUDE_TERMINAL_CLEAR_INPUT) return;
-                writes.push(data);
                 const index = yield* Ref.get(cursor);
                 const entry = transcript.entries[index];
                 const expected =
                   entry?.type === "expect_outbound"
                     ? (entry.frame as { data?: unknown }).data
                     : null;
-                if (expected !== data) {
-                  unexpectedWrites.push(data);
+                // The adapter types a paste and its Enter as two writes; the recording holds one.
+                const typed = `${partial}${data}`;
+                if (
+                  typeof expected === "string" &&
+                  typed !== expected &&
+                  expected.startsWith(typed)
+                ) {
+                  partial = typed;
+                  return;
+                }
+                partial = "";
+                writes.push(typed);
+                if (expected !== typed) {
+                  unexpectedWrites.push(typed);
                   return;
                 }
                 yield* Ref.set(cursor, index + 1);

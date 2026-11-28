@@ -45,7 +45,8 @@ export type ClaudeTranscriptEntry =
     }
   | {
       readonly type: "system";
-      readonly subtype: "turn_duration";
+      /** `local_command` lines record a slash command the CLI ran without the model. */
+      readonly subtype: "turn_duration" | "local_command";
       readonly uuid: string;
       readonly line: TranscriptLine;
     };
@@ -115,8 +116,8 @@ function decodeEntry(raw: string): ClaudeTranscriptEntry | undefined {
           }
         : undefined;
     case "system":
-      return line["subtype"] === "turn_duration"
-        ? { type: "system", subtype: "turn_duration", uuid, line }
+      return line["subtype"] === "turn_duration" || line["subtype"] === "local_command"
+        ? { type: "system", subtype: line["subtype"], uuid, line }
         : undefined;
     default:
       return undefined;

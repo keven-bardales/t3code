@@ -86,12 +86,25 @@ import * as ClaudeTerminalRuntime from "./ClaudeTerminalRuntime.ts";
 import { type ClaudeTranscriptEntry, mapTranscriptEntry } from "./ClaudeTerminalTranscript.ts";
 
 const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
-const READY_WAIT = Duration.seconds(30);
-const INTERRUPT_WAIT = Duration.seconds(30);
+/** How long a start may go without SessionStart before T3 says the TUI waits for the person. */
+export const CLAUDE_TERMINAL_READY_NOTICE_WAIT = Duration.seconds(10);
+/** How long Stop waits for the CLI to confirm an Esc before it ends the turn itself. */
+export const CLAUDE_TERMINAL_INTERRUPT_WAIT = Duration.seconds(10);
 /** How long a pasted prompt may sit in the TUI before the turn fails. */
 export const CLAUDE_TERMINAL_SUBMIT_WAIT = Duration.seconds(30);
 /** How long Stop waits for the CLI to take a prompt before it ends the turn itself. */
-export const CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT = Duration.seconds(5);
+export const CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT = Duration.seconds(2);
+// The TUI can drop an Enter that arrives in the same read as a paste.
+export const CLAUDE_TERMINAL_SUBMIT_KEY_DELAY = Duration.millis(100);
+/** How long each Enter waits for UserPromptSubmit before it is pressed again. */
+export const CLAUDE_TERMINAL_SUBMIT_RETRY_WAIT = Duration.seconds(2);
+export const CLAUDE_TERMINAL_SUBMIT_RETRIES = 3;
+/** How long a slash command may show nothing before T3 ends its turn and points to the TUI. */
+export const CLAUDE_TERMINAL_COMMAND_WAIT = Duration.seconds(5);
+const SLASH_COMMAND = /^\/([A-Za-z0-9][\w:.-]*)(?:\s|$)/;
+const LOCAL_COMMAND_OUTPUT =
+  /^\s*<local-command-(?:stdout|stderr)>([\s\S]*?)(?:<\/local-command-(?:stdout|stderr)>\s*)?$/;
+const ANSI_SEQUENCE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 // Stop can reach the hook before the last JSONL lines; fs.watch on Windows may miss that write.
 const STOP_TAIL_RETRIES = [100, 300, 1000, 2000, 4000].map((millis) => Duration.millis(millis));
 /** Ctrl+E then Ctrl+U: clears a draft typed in the TUI so a pasted prompt is not appended to it. */
@@ -243,6 +256,8 @@ interface ActiveTurn {
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   providerTurn: OrchestrationV2ProviderTurn;
   promptId: string | undefined;
+  /** The slash command this turn typed, which may run without the model. */
+  readonly command: string | undefined;
   readonly submitted: Deferred.Deferred<void>;
   readonly done: Deferred.Deferred<void>;
   readonly ordinals: Map<string, number>;
@@ -288,6 +303,8 @@ interface Launch {
   readonly settings: LaunchSettings;
   /** Whether the CLI has a conversation on disk to `--resume`. */
   hasConversation: boolean;
+  /** A slash command left a panel open that the next paste would land in. */
+  panelOpen: boolean;
 }
 
 /** What a running process was started with; a turn that asks for other values relaunches it. */
@@ -321,16 +338,22 @@ const textOf = (content: unknown): string | undefined => {
 /** A user line that starts a new prompt, not a notice the CLI wrote mid-turn with its own id. */
 const isPromptEntry = (entry: ClaudeTranscriptEntry) => {
   if (entry.type !== "user" || entry.promptId === undefined) return false;
+  if (!mapTranscriptEntry(entry).some((block) => block.kind === "user_text")) return false;
   const origin = entry.line["origin"];
-  if (isRecord(origin) && typeof origin["kind"] === "string" && origin["kind"] !== "human") {
-    return false;
-  }
+  // A typed slash command is recorded as `<command-name>` text with a human origin.
+  if (isRecord(origin) && typeof origin["kind"] === "string") return origin["kind"] === "human";
   const text = textOf(entry.content);
-  return (
-    text !== undefined &&
-    !NON_PROMPT_TEXT.test(text) &&
-    mapTranscriptEntry(entry).some((block) => block.kind === "user_text")
-  );
+  return text !== undefined && !NON_PROMPT_TEXT.test(text);
+};
+
+const isSystemPromptText = (text: string | undefined) =>
+  text !== undefined && NON_PROMPT_TEXT.test(text);
+
+const localCommandOutput = (entry: ClaudeTranscriptEntry) => {
+  const content = entry.line["content"];
+  if (typeof content !== "string") return undefined;
+  const match = LOCAL_COMMAND_OUTPUT.exec(content);
+  return match === null ? undefined : (match[1] ?? "").replace(ANSI_SEQUENCE, "").trim();
 };
 
 export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV2")(function* (
@@ -861,7 +884,9 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         turn: ActiveTurn,
         entry: ClaudeTranscriptEntry,
       ) {
-        if (entry.type === "system") return yield* finish(turn, "completed");
+        if (entry.type === "system") {
+          return entry.subtype === "turn_duration" ? yield* finish(turn, "completed") : undefined;
+        }
         for (const block of mapTranscriptEntry(entry)) {
           if (active !== turn) return;
           switch (block.kind) {
@@ -903,7 +928,22 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         }
       });
 
+      // A command the CLI runs itself fires no hook and writes its output as a system line.
+      const onLocalCommand = Effect.fnUntraced(function* (entry: ClaudeTranscriptEntry) {
+        const turn = active;
+        if (!turn || turn.command === undefined || turn.promptId !== undefined) return;
+        const output = localCommandOutput(entry);
+        if (output === undefined) return;
+        if (output.length > 0) {
+          yield* publishText(turn, `local:${entry.uuid}`, output, "assistant_message");
+        }
+        yield* finish(turn, "completed");
+      });
+
       const onTranscript = Effect.fnUntraced(function* (entry: ClaudeTranscriptEntry) {
+        if (entry.type === "system" && entry.subtype === "local_command") {
+          return yield* onLocalCommand(entry);
+        }
         if (entry.type === "user" && entry.promptId !== undefined && isPromptEntry(entry)) {
           segment = entry.promptId;
           for (const key of segments.keys()) {
@@ -1021,6 +1061,8 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
 
       const onHook = Effect.fnUntraced(function* (event: ClaudeHookEvent) {
         const promptId = stringField(event.payload, "prompt_id");
+        // Any hook means the CLI is past its startup dialogs, even if SessionStart never came.
+        if (launch) yield* Deferred.succeed(launch.ready, undefined);
         switch (event.name) {
           case "SessionStart": {
             const current = launch;
@@ -1039,13 +1081,14 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           case "UserPromptSubmit": {
             if (promptId === undefined) return;
             if (launch) launch.hasConversation = true;
-            if (active && active.promptId === undefined) {
+            const prompt = stringField(event.payload, "prompt");
+            // A background task's notification submits itself while a pasted prompt still waits.
+            if (active && active.promptId === undefined && !isSystemPromptText(prompt)) {
               active.promptId = promptId;
               yield* Deferred.succeed(active.submitted, undefined);
               return yield* flushSegment(active);
             }
             if (active || wake || !thread?.appThreadId) return;
-            const prompt = stringField(event.payload, "prompt");
             const held: Wake = { promptId, prompt, hooks: [] };
             wake = held;
             yield* updateSession("running");
@@ -1153,15 +1196,17 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         const hooks = yield* inLaunch(runtimeSeam.hooks(`${options.instanceId}:${nativeId}`)).pipe(
           Effect.catch(failLaunch),
         );
+        // `--add-dir` asks to trust each folder on every launch; settings add them without asking.
+        const extraDirs = [options.attachmentsDir, ...(runtimePolicy.workspace?.extraRoots ?? [])];
         const settingsPath = yield* inLaunch(
           runtimeSeam.writeSettings(
             jsonArgument({
               ...settings.settings,
               ...buildClaudeHookSettings(hooks.endpoint, hooks.sessionStartBridge),
+              permissions: { additionalDirectories: extraDirs },
             }),
           ),
         ).pipe(Effect.catch(failLaunch));
-        const extraDirs = [options.attachmentsDir, ...(runtimePolicy.workspace?.extraRoots ?? [])];
         const args = [
           ...command.prefix,
           mode === "new" ? "--session-id" : "--resume",
@@ -1172,7 +1217,6 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           settings.permissionMode,
           ...(settings.model.length > 0 ? ["--model", settings.model] : []),
           ...(settings.effort === undefined ? [] : ["--effort", settings.effort]),
-          ...extraDirs.flatMap((dir) => ["--add-dir", dir]),
           ...tokenizeCliArgs(options.settings.launchArgs),
         ];
         const dialog = yield* runtimeSeam.startupDialog({ cwd, claudeJsonPath });
@@ -1209,6 +1253,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           threadId,
           settings,
           hasConversation: mode === "resume",
+          panelOpen: false,
         };
         const guarded = <A>(effect: Effect.Effect<A>) =>
           permit.withPermits(1)(
@@ -1317,7 +1362,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           promptEffort === undefined
             ? withAttachments
             : applyClaudePromptEffortPrefix(withAttachments, promptEffort);
-        return `${TERMINAL_BRACKETED_PASTE_START}${text}${TERMINAL_BRACKETED_PASTE_END}\r`;
+        return `${TERMINAL_BRACKETED_PASTE_START}${text}${TERMINAL_BRACKETED_PASTE_END}`;
       });
 
       const relaunchForTurn = Effect.fnUntraced(function* (
@@ -1362,7 +1407,8 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             text,
             attachments: [],
             streaming: false,
-            createdBy: "agent",
+            // The person typed it in the Terminal view.
+            createdBy: "user",
             creationSource: "provider",
             createdAt: time,
             updatedAt: time,
@@ -1373,7 +1419,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
           driver: CLAUDE_PROVIDER,
           turnItem: {
             ...base,
-            createdBy: "agent",
+            createdBy: "user",
             creationSource: "provider",
             nodeId: turn.input.rootNodeId,
             nativeItemRef: nativeRef(key, "weak"),
@@ -1403,6 +1449,45 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         );
       });
 
+      const awaitTaken = (turn: ActiveTurn, wait: Duration.Duration) =>
+        Effect.raceFirst(Deferred.await(turn.submitted), Deferred.await(turn.done)).pipe(
+          Effect.timeoutOption(wait),
+          Effect.map((taken) => taken._tag === "Some"),
+        );
+
+      const waitingForSubmit = (turn: ActiveTurn, current: Launch) =>
+        active === turn && turn.promptId === undefined && launch === current;
+
+      // Enter goes apart from the paste and again while the TUI has not taken the prompt; an
+      // extra Enter on an empty composer does nothing. A slash command may open a panel instead,
+      // where Enter would act, so its turn ends after a wait and points to the Terminal view.
+      const submit = Effect.fnUntraced(function* (turn: ActiveTurn, current: Launch) {
+        yield* Effect.sleep(CLAUDE_TERMINAL_SUBMIT_KEY_DELAY);
+        if (!waitingForSubmit(turn, current)) return;
+        yield* current.process.write("\r");
+        if (turn.command !== undefined) {
+          if (yield* awaitTaken(turn, CLAUDE_TERMINAL_COMMAND_WAIT)) return;
+          yield* current.poke;
+          return yield* permit.withPermits(1)(
+            Effect.suspend(() => {
+              if (!waitingForSubmit(turn, current)) return Effect.void;
+              current.panelOpen = true;
+              return publishNotification(turn, {
+                message: `Claude showed /${turn.command} in the Terminal view.`,
+              }).pipe(Effect.andThen(finish(turn, "completed")));
+            }),
+          );
+        }
+        for (let attempt = 0; attempt < CLAUDE_TERMINAL_SUBMIT_RETRIES; attempt++) {
+          if (yield* awaitTaken(turn, CLAUDE_TERMINAL_SUBMIT_RETRY_WAIT)) return;
+          yield* permit.withPermits(1)(
+            Effect.suspend(() =>
+              waitingForSubmit(turn, current) ? current.process.write("\r") : Effect.void,
+            ),
+          );
+        }
+      });
+
       const startTurn = Effect.fnUntraced(function* (
         turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
       ) {
@@ -1424,10 +1509,25 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
                 ),
               ),
             );
-            // A dialog waits for the person, so only an unattended start has a deadline.
-            yield* current.dialog === undefined
-              ? waiting.pipe(Effect.timeoutOption(READY_WAIT), Effect.asVoid)
-              : waiting;
+            // A dialog T3 could not foresee waits for the person too; a paste would land in it
+            // and Enter would pick its default, which can be "No, exit".
+            if (current.dialog === undefined) {
+              const ready = yield* waiting.pipe(
+                Effect.timeoutOption(CLAUDE_TERMINAL_READY_NOTICE_WAIT),
+              );
+              if (ready._tag === "None") {
+                yield* permit.withPermits(1)(
+                  Effect.suspend(() =>
+                    launch === current && !current.initialized
+                      ? updateSession("starting", { startupPhase: "terminal_input" })
+                      : Effect.void,
+                  ),
+                );
+                yield* waiting;
+              }
+            } else {
+              yield* waiting;
+            }
           }
         }
         return yield* permit.withPermits(1)(
@@ -1463,6 +1563,10 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
                 completedAt: null,
               },
               promptId: adopted?.promptId,
+              command:
+                adopted === undefined && turnInput.message.attachments.length === 0
+                  ? SLASH_COMMAND.exec(turnInput.message.text.trim())?.[1]
+                  : undefined,
               submitted: yield* Deferred.make<void>(),
               done: yield* Deferred.make<void>(),
               ordinals: new Map(),
@@ -1490,7 +1594,11 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             if (continuation && !adopted) return yield* finish(turn, "completed");
             if (adopted) {
               yield* Deferred.succeed(turn.submitted, undefined);
-              if (adopted.prompt !== undefined && adopted.prompt.trim().length > 0) {
+              if (
+                adopted.prompt !== undefined &&
+                adopted.prompt.trim().length > 0 &&
+                !isSystemPromptText(adopted.prompt)
+              ) {
                 yield* publishTypedPrompt(turn, adopted.prompt);
               }
               for (const event of adopted.hooks) {
@@ -1499,9 +1607,18 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
               }
               return yield* flushSegment(turn);
             }
-            const pasted = yield* prompt(turnInput.message, current.settings.promptEffort);
+            // An effort keyword in front of a slash command would make it plain text.
+            const pasted = yield* prompt(
+              turnInput.message,
+              turn.command === undefined ? current.settings.promptEffort : undefined,
+            );
+            if (current.panelOpen) {
+              current.panelOpen = false;
+              yield* current.process.write("\x1b");
+            }
             yield* current.process.write(CLAUDE_TERMINAL_CLEAR_INPUT);
             yield* current.process.write(pasted);
+            yield* submit(turn, current).pipe(Effect.forkIn(current.scope));
             yield* watchSubmit(turn).pipe(Effect.forkIn(current.scope));
           }),
         );
@@ -1512,34 +1629,35 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
       ) {
         const turn = active;
         if (!turn || turn.providerTurn.id !== args.providerTurnId) return;
-        // Esc before the CLI took the prompt would clear the composer, not stop a turn.
-        const taken = yield* Effect.raceFirst(
-          Deferred.await(turn.submitted),
-          Deferred.await(turn.done),
-        ).pipe(Effect.timeoutOption(CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT));
+        const taken = yield* awaitTaken(turn, CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT);
         if (yield* Deferred.isDone(turn.done)) return;
         const current = launch;
         if (!current) return;
-        yield* current.process.write("\x1b");
-        // The prompt sits in a dialog or the composer; nothing will report the turn's end.
-        if (taken._tag === "None") {
-          return yield* permit.withPermits(1)(finish(turn, "interrupted"));
+        // The prompt still sits in the composer, where Esc would act on whatever else the TUI
+        // runs; nothing will report this turn's end, so it ends here.
+        if (!taken) {
+          const cleared = yield* permit.withPermits(1)(
+            Effect.suspend(() =>
+              active === turn && turn.promptId === undefined
+                ? current.process
+                    .write(CLAUDE_TERMINAL_CLEAR_INPUT)
+                    .pipe(Effect.andThen(finish(turn, "interrupted")), Effect.as(true))
+                : Effect.succeed(false),
+            ),
+          );
+          if (cleared || (yield* Deferred.isDone(turn.done))) return;
         }
-        yield* Deferred.await(turn.done).pipe(
-          Effect.timeoutOption(INTERRUPT_WAIT),
-          Effect.flatMap((result) =>
-            result._tag === "Some"
-              ? Effect.void
-              : Effect.fail(
-                  new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
-                    driver: CLAUDE_PROVIDER,
-                    providerThreadId: args.providerThread.id,
-                    providerTurnId: args.providerTurnId,
-                    timeoutMs: Duration.toMillis(INTERRUPT_WAIT),
-                  }),
-                ),
+        yield* current.process.write("\x1b");
+        // The JSONL interrupt line ends the turn; a missed file event must not hang Stop.
+        const confirmed = yield* Deferred.await(turn.done).pipe(
+          Effect.raceFirst(
+            Effect.forever(Effect.sleep(Duration.seconds(1)).pipe(Effect.andThen(current.poke))),
           ),
+          Effect.timeoutOption(CLAUDE_TERMINAL_INTERRUPT_WAIT),
         );
+        if (confirmed._tag === "None") {
+          yield* permit.withPermits(1)(finish(turn, "interrupted"));
+        }
       });
 
       const respond = Effect.fnUntraced(function* (

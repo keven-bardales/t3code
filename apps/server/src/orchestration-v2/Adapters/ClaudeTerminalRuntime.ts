@@ -137,21 +137,53 @@ export const readClaudeStartupDialog = Effect.fn("ClaudeTerminalRuntime.readStar
     readonly cwd: string;
     readonly claudeJsonPath: string;
     readonly homeDirectory: string;
+    /** Highest directory searched for memory files; defaults to the filesystem root. */
+    readonly searchRoot?: string;
   }) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const read = (file: string) =>
       fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
-    const project = projectEntry(yield* read(input.claudeJsonPath), input.cwd);
-    if (project?.["hasTrustDialogAccepted"] !== true) return "trust" as const;
+    const claudeJson = yield* read(input.claudeJsonPath);
+    // The CLI trusts a git worktree whose main checkout it trusts, but not other subfolders.
+    const gitLink = /^gitdir:\s*(.+?)\s*$/m.exec(yield* read(path.join(input.cwd, ".git")));
+    const worktreeGitDir =
+      gitLink?.[1] === undefined ? undefined : path.resolve(input.cwd, gitLink[1]);
+    const mainCheckout =
+      worktreeGitDir !== undefined &&
+      path.basename(path.dirname(worktreeGitDir)) === "worktrees" &&
+      path.basename(path.dirname(path.dirname(worktreeGitDir))) === ".git"
+        ? path.dirname(path.dirname(path.dirname(worktreeGitDir)))
+        : undefined;
+    const project = [input.cwd, ...(mainCheckout === undefined ? [] : [mainCheckout])]
+      .map((cwd) => projectEntry(claudeJson, cwd))
+      .find((entry) => entry?.["hasTrustDialogAccepted"] === true);
+    if (project === undefined) return "trust" as const;
     if (
       project["hasClaudeMdExternalIncludesApproved"] === true ||
       project["hasClaudeMdExternalIncludesWarningShown"] === true
     ) {
       return undefined;
     }
-    for (const name of PROJECT_MEMORY_FILES) {
-      const file = path.join(input.cwd, name);
+    // The CLI loads memory files from the cwd and every ancestor; user memory is not a project file.
+    const userMemory = new Set(
+      [
+        path.join(input.homeDirectory, ".claude", "CLAUDE.md"),
+        // With CLAUDE_CONFIG_DIR set, .claude.json lives in the config dir next to user memory.
+        ...(path.resolve(path.dirname(input.claudeJsonPath)) === path.resolve(input.homeDirectory)
+          ? []
+          : [path.join(path.dirname(input.claudeJsonPath), "CLAUDE.md")]),
+      ].map((file) => path.resolve(file)),
+    );
+    const directories: Array<string> = [];
+    for (let dir = path.resolve(input.cwd); ; dir = path.dirname(dir)) {
+      directories.push(dir);
+      if (path.dirname(dir) === dir || dir === input.searchRoot) break;
+    }
+    const memoryFiles = directories
+      .flatMap((dir) => PROJECT_MEMORY_FILES.map((name) => path.join(dir, name)))
+      .filter((file) => !userMemory.has(path.resolve(file)));
+    for (const file of memoryFiles) {
       for (const target of claudeMemoryImports(yield* read(file))) {
         const resolved = target.startsWith("~")
           ? path.join(input.homeDirectory, target.slice(1))

@@ -99,6 +99,11 @@ const firstPtyWrite = (transcript: ProviderReplayTranscript, from = 0) =>
       entry.type === "expect_outbound" ? [(entry.frame as { data: string }).data] : [],
     );
 
+// Lets forked fibers reach their sleeps before the test clock moves.
+const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, {
+  discard: true,
+});
+
 /** Opens a terminal-mode session on a scripted PTY and gives the test a pull-based event log. */
 const openScripted = Effect.fn("openScripted")(function* (
   fixture: ClaudeTerminalFixtureName,
@@ -106,6 +111,8 @@ const openScripted = Effect.fn("openScripted")(function* (
     readonly environment?: Record<string, string>;
     readonly modelSelection?: ModelSelection;
     readonly adapter?: Partial<ClaudeTerminalAdapterV2.ClaudeTerminalAdapterV2Options>;
+    /** The test runs on the live clock, so the Enter after each paste comes on its own. */
+    readonly liveClock?: boolean;
   } = {},
 ) {
   const modelSelection = options.modelSelection ?? MODEL_SELECTION;
@@ -182,9 +189,15 @@ const openScripted = Effect.fn("openScripted")(function* (
         modelSelection: overrides.modelSelection ?? modelSelection,
         runtimePolicy: overrides.runtimePolicy ?? RUNTIME_POLICY,
       });
+      // The adapter types Enter a moment after the paste.
+      yield* settle;
+      yield* options.liveClock === true
+        ? Effect.sleep(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_SUBMIT_KEY_DELAY)
+        : TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_SUBMIT_KEY_DELAY);
     });
   return {
     transcript,
+    attachmentsDir,
     probe: scripted.probe,
     adapter,
     runtime,
@@ -197,10 +210,6 @@ const openScripted = Effect.fn("openScripted")(function* (
 });
 
 const isTerminal = (event: Event) => event.type === "turn.terminal";
-// Lets forked fibers reach their sleeps before the test clock moves.
-const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, {
-  discard: true,
-});
 const turnItems = (events: ReadonlyArray<Event>) =>
   events.flatMap((event) => (event.type === "turn_item.updated" ? [event.turnItem] : []));
 
@@ -430,6 +439,7 @@ describe("ClaudeTerminalAdapterV2", () => {
           typed.type === "message.updated" ? typed.message.text : null,
           "hello after trust",
         );
+        assert.equal(typed.type === "message.updated" ? typed.message.createdBy : null, "user");
         const terminal = yield* session.until(isTerminal);
         assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "completed");
       }).pipe(Effect.provide(testLayer)),
@@ -552,30 +562,36 @@ describe("ClaudeTerminalAdapterV2", () => {
     }).pipe(Effect.provide(testLayer)),
   );
 
-  it.effect("ends the turn interrupted when Stop comes before claude took the prompt", () =>
-    Effect.gen(function* () {
-      const session = yield* openScripted("claude_terminal_basic", {
-        holdAtLabel: "hook:UserPromptSubmit",
-      });
-      yield* session.startTurn("hello spike line one\nline two");
-      const started = yield* session.until((event) => event.type === "provider_turn.updated");
-      yield* session.probe.held;
-      if (started.type !== "provider_turn.updated") return;
+  it.effect(
+    "clears the prompt and ends the turn interrupted when Stop comes before claude took it",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* openScripted("claude_terminal_basic", {
+          holdAtLabel: "hook:UserPromptSubmit",
+        });
+        yield* session.startTurn("hello spike line one\nline two");
+        const started = yield* session.until((event) => event.type === "provider_turn.updated");
+        yield* session.probe.held;
+        if (started.type !== "provider_turn.updated") return;
 
-      const interrupt = yield* session.runtime
-        .interruptTurn({
-          providerThread: session.providerThread,
-          providerTurnId: started.providerTurn.id,
-        })
-        .pipe(Effect.forkScoped);
-      yield* settle;
-      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT);
-      yield* Fiber.join(interrupt);
-      const terminal = yield* session.until(isTerminal);
+        const interrupt = yield* session.runtime
+          .interruptTurn({
+            providerThread: session.providerThread,
+            providerTurnId: started.providerTurn.id,
+          })
+          .pipe(Effect.forkScoped);
+        yield* settle;
+        yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT);
+        yield* Fiber.join(interrupt);
+        const terminal = yield* session.until(isTerminal);
 
-      assert.equal(session.probe.writes.at(-1), "\x1b");
-      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "interrupted");
-    }).pipe(Effect.provide(testLayer)),
+        assert.equal(
+          session.probe.rawWrites.at(-1),
+          ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_CLEAR_INPUT,
+        );
+        assert.notInclude(session.probe.rawWrites, "\x1b");
+        assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "interrupted");
+      }).pipe(Effect.provide(testLayer)),
   );
 
   it.effect("fails a turn whose prompt claude never takes and points to the Terminal view", () =>
@@ -718,9 +734,11 @@ describe("ClaudeTerminalAdapterV2", () => {
 
       assert.deepEqual(session.probe.rawWrites, [
         "\x05\x15",
-        `\x1b[200~${prompt1}\x1b[201~\r`,
+        `\x1b[200~${prompt1}\x1b[201~`,
+        "\r",
         "\x05\x15",
-        `\x1b[200~${prompt2}\x1b[201~\r`,
+        `\x1b[200~${prompt2}\x1b[201~`,
+        "\r",
       ]);
     }).pipe(Effect.provide(testLayer)),
   );
@@ -945,6 +963,7 @@ describe("ClaudeTerminalAdapterV2", () => {
       Effect.gen(function* () {
         const session = yield* openScripted("claude_terminal_basic", {
           holdAtLabel: "transcript:assistant",
+          liveClock: true,
         });
         yield* session.startTurn("hello spike line one\nline two");
         yield* session.probe.held;
@@ -973,5 +992,184 @@ describe("ClaudeTerminalAdapterV2", () => {
           "completed",
         );
       }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("gives the attachments folder to the CLI in its settings, not as --add-dir", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic");
+
+      const args = session.probe.launches[0]?.args ?? [];
+      // `--add-dir` opens a dialog on every launch that eats the first prompt.
+      assert.notInclude(args, "--add-dir");
+      const settings = JSON.parse(session.probe.settingsFiles[0]?.contents ?? "{}");
+      assert.deepEqual(settings.permissions?.additionalDirectories, [session.attachmentsDir]);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("presses Enter again, a bounded number of times, until claude takes the prompt", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", {
+        holdAtLabel: "hook:UserPromptSubmit",
+      });
+      yield* session.startTurn("hello spike line one\nline two");
+      yield* session.probe.held;
+      const enters = () => session.probe.rawWrites.filter((data) => data === "\r").length;
+      assert.equal(enters(), 1);
+
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_SUBMIT_RETRY_WAIT);
+      yield* settle;
+      assert.equal(enters(), 2);
+      for (let step = 0; step < 6; step++) {
+        yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_SUBMIT_RETRY_WAIT);
+        yield* settle;
+      }
+      assert.equal(enters(), 1 + ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_SUBMIT_RETRIES);
+
+      yield* session.probe.resume;
+      const terminal = yield* session.until(isTerminal);
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "completed");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not take a background task's prompt for an unsubmitted one, and Stop clears it",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* openScripted("claude_terminal_basic", {
+          holdAtLabel: "hook:UserPromptSubmit",
+        });
+        yield* session.startTurn("hello spike line one\nline two");
+        const started = yield* session.until((event) => event.type === "provider_turn.updated");
+        yield* session.probe.held;
+        if (started.type !== "provider_turn.updated") return;
+        // Recorded from claude 2.1.332: a finished background command submits its own prompt.
+        yield* session.probe.injectHook({
+          name: "UserPromptSubmit",
+          payload: {
+            hook_event_name: "UserPromptSubmit",
+            prompt_id: "task-prompt",
+            prompt: "<task-notification>\n<task-id>bjdyohemd</task-id>\n<status>completed</status>",
+          },
+        });
+        yield* session.probe.injectHook({
+          name: "Stop",
+          payload: {
+            hook_event_name: "Stop",
+            prompt_id: "task-prompt",
+            last_assistant_message: "The sleep finished.",
+          },
+        });
+        yield* settle;
+
+        const interrupt = yield* session.runtime
+          .interruptTurn({
+            providerThread: session.providerThread,
+            providerTurnId: started.providerTurn.id,
+          })
+          .pipe(Effect.forkScoped);
+        yield* settle;
+        yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT);
+        yield* Fiber.join(interrupt);
+        const terminal = yield* session.until(isTerminal);
+
+        assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "interrupted");
+        assert.notInclude(session.probe.rawWrites, "\x1b");
+        assert.equal(
+          session.probe.rawWrites.at(-1),
+          ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_CLEAR_INPUT,
+        );
+        assert.isFalse(
+          turnItems(session.seen).some(
+            (item) => item.type === "assistant_message" && item.text === "The sleep finished.",
+          ),
+        );
+      }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("ends a submitted turn interrupted when claude never confirms the Esc", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", { holdAtLabel: "hook:Stop" });
+      yield* session.startTurn("hello spike line one\nline two");
+      const started = yield* session.until((event) => event.type === "provider_turn.updated");
+      yield* session.probe.held;
+      if (started.type !== "provider_turn.updated") return;
+
+      const interrupt = yield* session.runtime
+        .interruptTurn({
+          providerThread: session.providerThread,
+          providerTurnId: started.providerTurn.id,
+        })
+        .pipe(Effect.forkScoped);
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_INTERRUPT_WAIT);
+      yield* Fiber.join(interrupt);
+      const terminal = yield* session.until(isTerminal);
+
+      assert.include(session.probe.rawWrites, "\x1b");
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "interrupted");
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("ends local slash commands with their output and still runs model commands", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_local_command");
+      const replies = () =>
+        turnItems(session.seen).flatMap((item) =>
+          item.type === "assistant_message" ? [item.text] : [],
+        );
+
+      yield* session.startTurn("/context");
+      const context = yield* session.until(isTerminal);
+      assert.equal(context.type === "turn.terminal" ? context.status : null, "completed");
+      assert.isTrue(replies().some((text) => text.includes("Context usage")));
+      assert.isFalse(replies().some((text) => text.includes("\x1b[")));
+
+      // /status opens a panel in the TUI and writes nothing anywhere.
+      yield* session.startTurn("/status");
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_COMMAND_WAIT);
+      const status = yield* session.until(isTerminal);
+      assert.equal(status.type === "turn.terminal" ? status.status : null, "completed");
+      assert.isTrue(
+        turnItems(session.seen).some(
+          (item) => item.type === "notification" && item.summary.includes("/status"),
+        ),
+      );
+
+      yield* session.startTurn("/greet");
+      const greet = yield* session.until(isTerminal);
+      assert.equal(greet.type === "turn.terminal" ? greet.status : null, "completed");
+      assert.isTrue(replies().some((text) => text.startsWith("Reply to:")));
+      assert.deepEqual(session.probe.unexpectedWrites, []);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("waits in the terminal when the CLI shows a dialog it could not foresee", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_basic", {
+        holdAtLabel: "hook:SessionStart",
+      });
+      yield* session.probe.held;
+      const turn = yield* session
+        .startTurn("hello spike line one\nline two")
+        .pipe(Effect.forkScoped);
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_READY_NOTICE_WAIT);
+      yield* session.until(
+        (event) =>
+          event.type === "provider_session.updated" &&
+          event.providerSession.startupPhase === "terminal_input",
+      );
+      yield* settle;
+      yield* TestClock.adjust(Duration.minutes(5));
+      yield* settle;
+      assert.deepEqual(session.probe.writes, []);
+
+      yield* session.probe.resume;
+      yield* Fiber.join(turn);
+      const terminal = yield* session.until(isTerminal);
+      assert.equal(terminal.type === "turn.terminal" ? terminal.status : null, "completed");
+    }).pipe(Effect.provide(testLayer)),
   );
 });

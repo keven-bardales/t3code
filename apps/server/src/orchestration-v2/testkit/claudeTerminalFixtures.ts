@@ -13,7 +13,8 @@ export type ClaudeTerminalFixtureName =
   | "claude_terminal_approval"
   | "claude_terminal_approval_deny"
   | "claude_terminal_interrupt"
-  | "claude_terminal_terminal_prompt";
+  | "claude_terminal_terminal_prompt"
+  | "claude_terminal_local_command";
 
 export const readClaudeTerminalFixture = Effect.fn("readClaudeTerminalFixture")(function* (
   name: ClaudeTerminalFixtureName,

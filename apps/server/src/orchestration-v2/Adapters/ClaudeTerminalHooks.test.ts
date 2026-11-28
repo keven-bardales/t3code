@@ -286,8 +286,8 @@ describe("ClaudeTerminalHooks", () => {
     const endpoint = "http://127.0.0.1:3773/api/provider-hooks/claude";
     const settings = ClaudeTerminalHooks.buildClaudeHookSettings(endpoint, {
       command: [
-        "C:\\Users\\Keven Bardales\\AppData\\Local\\Programs\\T3 Code\\T3 Code.exe",
-        "C:\\Users\\Keven Bardales\\app's\\bin.mjs",
+        "C:\\Users\\Example User\\AppData\\Local\\Programs\\T3 Code\\T3 Code.exe",
+        "C:\\Users\\Example User\\app's\\bin.mjs",
         "__claude-hook-bridge",
       ],
       platform: "win32",
@@ -297,7 +297,7 @@ describe("ClaudeTerminalHooks", () => {
     assert.equal(hook?.["shell"], "powershell");
     assert.equal(
       hook?.["command"],
-      "$env:ELECTRON_RUN_AS_NODE='1'; & 'C:\\Users\\Keven Bardales\\AppData\\Local\\Programs\\T3 Code\\T3 Code.exe' 'C:\\Users\\Keven Bardales\\app''s\\bin.mjs' '__claude-hook-bridge' 'http://127.0.0.1:3773/api/provider-hooks/claude' 'SessionStart'",
+      "$env:ELECTRON_RUN_AS_NODE='1'; & 'C:\\Users\\Example User\\AppData\\Local\\Programs\\T3 Code\\T3 Code.exe' 'C:\\Users\\Example User\\app''s\\bin.mjs' '__claude-hook-bridge' 'http://127.0.0.1:3773/api/provider-hooks/claude' 'SessionStart'",
     );
   });
 

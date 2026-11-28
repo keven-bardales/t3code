@@ -1,6 +1,6 @@
 // Claude Code delivers SessionStart only to command hooks. bin.ts dispatches this subcommand before
 // the CLI loads, so a hook costs one small process that forwards its stdin to the server's endpoint.
-export const CLAUDE_HOOK_BRIDGE_COMMAND = "__claude-hook-bridge";
+const CLAUDE_HOOK_BRIDGE_COMMAND = "__claude-hook-bridge";
 export const CLAUDE_HOOK_TOKEN_ENV = "T3_CLAUDE_HOOK_TOKEN";
 
 const BRIDGE_TIMEOUT_MS = 5000;

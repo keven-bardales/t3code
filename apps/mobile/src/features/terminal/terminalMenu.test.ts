@@ -9,6 +9,7 @@ import {
   nextOpenTerminalId,
   previousLiveTerminalId,
   resolveProjectScriptTerminalId,
+  splitProviderTerminalSession,
   type TerminalMenuSession,
 } from "./terminalMenu";
 
@@ -98,5 +99,31 @@ describe("basename", () => {
     ["/", "/"],
   ])("names %s as %s", (input, expected) => {
     expect(basename(input)).toBe(expected);
+  });
+});
+
+describe("splitProviderTerminalSession", () => {
+  const shell = makeMenuSession({ terminalId: DEFAULT_TERMINAL_ID, status: "running" });
+  const agent = makeMenuSession({ terminalId: "provider-claude", status: "running" });
+
+  it("moves the agent terminal out of the session list", () => {
+    expect(
+      splitProviderTerminalSession({
+        sessions: [shell, agent],
+        providerTerminalId: "provider-claude",
+      }),
+    ).toEqual({ providerSession: agent, otherSessions: [shell] });
+  });
+
+  it("keeps an entry for the agent terminal before its session is listed", () => {
+    expect(
+      splitProviderTerminalSession({ sessions: [shell], providerTerminalId: "provider-claude" }),
+    ).toEqual({ providerSession: null, otherSessions: [shell] });
+  });
+
+  it("leaves the list unchanged when the provider has no terminal", () => {
+    expect(
+      splitProviderTerminalSession({ sessions: [shell, agent], providerTerminalId: null }),
+    ).toEqual({ providerSession: null, otherSessions: [shell, agent] });
   });
 });

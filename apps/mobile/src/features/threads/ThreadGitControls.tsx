@@ -27,6 +27,7 @@ import {
   basename,
   getTerminalStatusLabel,
   projectScriptMenuIcon,
+  splitProviderTerminalSession,
   type TerminalMenuSession,
 } from "../terminal/terminalMenu";
 import { projectScriptMenuLabel } from "@t3tools/shared/projectScriptsCopy";
@@ -108,6 +109,8 @@ export type ThreadGitControlsProps = ThreadGitMenuProps & {
   readonly canOpenFiles: boolean;
   readonly projectScripts: ReadonlyArray<ProjectScript>;
   readonly terminalSessions: ReadonlyArray<TerminalMenuSession>;
+  /** The terminal the provider runs in, when its session has one. */
+  readonly providerTerminalId?: string | null;
   readonly onOpenTerminal: (terminalId?: string | null) => void;
   readonly onOpenNewTerminal: () => void;
   readonly onRunProjectScript: (script: ProjectScript) => Promise<void>;
@@ -281,11 +284,40 @@ export function threadTerminalMenu(
   resolve: MessageResolver = m,
 ): AppBarMenu | null {
   if (!props.canOpenTerminal) return null;
+  const providerTerminalId = props.providerTerminalId ?? null;
+  const { providerSession, otherSessions } = splitProviderTerminalSession({
+    sessions: props.terminalSessions,
+    providerTerminalId,
+  });
+  const sessionSubtitle = (session: TerminalMenuSession) =>
+    [
+      getTerminalStatusLabel(
+        { status: session.status, hasRunningSubprocess: session.hasRunningSubprocess },
+        resolve,
+      ),
+      basename(session.cwd),
+    ]
+      .filter(Boolean)
+      .join(" · ");
   return {
     title: resolve(msg("Terminal")),
     icon: "terminal",
     separateBackground: false,
     items: [
+      ...(providerTerminalId === null
+        ? []
+        : [
+            {
+              id: "terminal-provider",
+              title: resolve(msg("Agent terminal")),
+              icon: "terminal",
+              subtitle:
+                providerSession === null
+                  ? resolve(msg("The terminal the agent runs in"))
+                  : sessionSubtitle(providerSession),
+              onPress: () => props.onOpenTerminal(providerTerminalId),
+            },
+          ]),
       ...(props.projectScripts.length > 0
         ? props.projectScripts.map((script) => ({
             id: `script-${script.id}`,
@@ -305,22 +337,11 @@ export function threadTerminalMenu(
               onPress: () => {},
             },
           ]),
-      ...props.terminalSessions.map((session) => ({
+      ...otherSessions.map((session) => ({
         id: `terminal-${session.terminalId}`,
         title: session.displayLabel,
         icon: "terminal",
-        subtitle: [
-          getTerminalStatusLabel(
-            {
-              status: session.status,
-              hasRunningSubprocess: session.hasRunningSubprocess,
-            },
-            resolve,
-          ),
-          basename(session.cwd),
-        ]
-          .filter(Boolean)
-          .join(" · "),
+        subtitle: sessionSubtitle(session),
         onPress: () => props.onOpenTerminal(session.terminalId),
       })),
       {

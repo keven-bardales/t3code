@@ -101,7 +101,8 @@ function selectedLiveProviderSession<
   const activeThread = projection.providerThreads.find(
     (thread) => thread.id === projection.thread.activeProviderThreadId,
   );
-  if (activeThread !== undefined && activeThread.providerInstanceId !== instanceId) return undefined;
+  if (activeThread !== undefined && activeThread.providerInstanceId !== instanceId)
+    return undefined;
   const session = projection.providerSessions.findLast(
     (session) =>
       session.providerInstanceId === instanceId &&

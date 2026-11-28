@@ -901,7 +901,8 @@ export default function ChatView(props: ChatViewProps) {
   const providerSubagentStatus =
     serverProjection === null ? null : deriveProviderSubagentStatus(serverProjection);
   const providerTerminal = deriveProviderInteractiveTerminal(serverProjection);
-  const providerTerminalShown = providerTerminal !== null && terminalUiState.mainView === "terminal";
+  const providerTerminalShown =
+    providerTerminal !== null && terminalUiState.mainView === "terminal";
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";

@@ -804,7 +804,7 @@ const InstanceIdleCompaction = Schema.Literals(
   INSTANCE_IDLE_COMPACTION_MODES.map((mode) => mode.value),
 );
 
-export const CLAUDE_LAUNCH_MODES = [
+const CLAUDE_LAUNCH_MODES = [
   { value: "sdk", label: "Agent SDK" },
   { value: "terminal", label: "Interactive terminal" },
 ] as const;

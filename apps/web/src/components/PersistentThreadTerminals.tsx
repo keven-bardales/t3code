@@ -6,6 +6,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { isProviderTerminalId } from "@t3tools/client-runtime/state/thread-execution";
 import { projectScriptCwd, projectScriptRuntimeEnv } from "@t3tools/shared/projectScripts";
 import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { useMessages } from "gt-react";
@@ -186,7 +187,8 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
 
   const closeTerminal = useStableCallback((terminalId: string) => {
     if (!terminalActions.canWrite()) return;
-    terminalActions.closeTerminalSession(terminalId);
+    // An exited provider terminal leaves the drawer; the server keeps it for the provider.
+    if (!isProviderTerminalId(terminalId)) terminalActions.closeTerminalSession(terminalId);
     storeCloseTerminal(threadRef, terminalId);
     if (visible) focusActiveDrawerTerminal(threadRef);
   });

@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { isProviderTerminalId } from "@t3tools/client-runtime/state/thread-execution";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -783,6 +784,121 @@ function TerminalSessionViewport({
         terminal.dispose();
         return null;
       }
+      // Defined before the first write or focus: either can make the surface emit input.
+      const canWriteInput = () => readEnvironmentScope(environmentId, AuthTerminalOperateScope);
+      const writeInputChunk = (
+        data: string,
+        kind?: "binary" | "reply",
+        options?: Pick<TerminalWriteInput, "bracketedPaste" | "plainWrite" | "expectedPid">,
+      ) =>
+        retainedTerminalWrite.current({
+          environmentId,
+          input: {
+            threadId,
+            terminalId,
+            data,
+            ...(kind === undefined ? {} : { [kind]: true }),
+            ...options,
+          },
+        });
+      const sendTerminalInput = (
+        data: string,
+        fallbackError: string,
+        kind?: "binary" | "reply",
+      ) => {
+        // The server rejects input until the shell runs, and each rejection would print an error.
+        // Input belongs to the shell and surface it was typed into; a restart the client has seen drops what is left.
+        const session = readTerminalSession();
+        const generation = writableSessionGeneration(session, hasTerminalWriteAccess());
+        const lifecycleVersion = session.lifecycleVersion;
+        if (generation === null) return;
+        const writeInput = terminalInputWriter(
+          JSON.stringify([environmentId, threadId, terminalId]),
+        );
+        let reported = false;
+        const report = (message: string) => {
+          if (reported || terminalRef.current !== terminal) return;
+          reported = true;
+          writeSystemMessage(terminal, message);
+        };
+        return writeInput(
+          data,
+          async (chunk, framing) => {
+            if (terminalRef.current !== terminal) return "not-dispatched";
+            const currentSession = appAtomRegistry.get(terminalSessionAtom);
+            if (
+              currentSession.lifecycleVersion !== lifecycleVersion ||
+              writableSessionGeneration(currentSession, canWriteInput()) !== generation
+            ) {
+              return "not-dispatched";
+            }
+            const expectedPid =
+              framing && session.supportsConditionalWrites ? session.pid : undefined;
+            if (expectedPid === null) return "not-dispatched";
+            const result = await writeInputChunk(chunk, kind, {
+              ...(kind ? {} : framing),
+              ...(expectedPid === undefined ? {} : { expectedPid }),
+            });
+            if (result._tag === "Success") return true;
+            const error = squashAtomCommandFailure(result);
+            if (isTerminalProcessChanged(error)) return "not-dispatched";
+            if (terminalRef.current === terminal && !isAtomCommandInterrupted(result)) {
+              report(thrownErrorMessage(error, m) ?? fallbackError);
+            }
+            return false;
+          },
+          // The attachment's PID stays with the paste even after the viewport detaches.
+          async (bracketed) => {
+            if (kind || session.pid === null) return true;
+            const expectedPid = session.supportsConditionalWrites ? session.pid : undefined;
+            const pidGuard = expectedPid === undefined ? {} : { expectedPid };
+            if (!bracketed) {
+              // Only releases the server's hold, which also ends when that process exits.
+              const current = appAtomRegistry.get(terminalSessionAtom);
+              if (current.lifecycleVersion !== lifecycleVersion) return true;
+              await writeInputChunk("", undefined, { plainWrite: "abort", ...pidGuard });
+              return true;
+            }
+            if (!canWriteInput()) return false;
+            if (!session.supportsConditionalWrites) {
+              const attached =
+                terminalRef.current === terminal ? appAtomRegistry.get(terminalSessionAtom) : null;
+              if (attached && attached.version > 0) {
+                if (attached.status === "closed" || attached.status === "exited") return true;
+                if (attached.pid !== null && attached.pid !== session.pid) return true;
+              }
+              const metadata = appAtomRegistry.get(
+                terminalEnvironment.metadata({ environmentId, input: null }),
+              );
+              if (!AsyncResult.isSuccess(metadata)) return false;
+              const current = metadata.value.find(
+                (item) => item.threadId === threadId && item.terminalId === terminalId,
+              );
+              if (current?.pid == null) return false;
+              if (attached) {
+                // An unguarded write needs both streams to agree the original PTY is running.
+                if (attached.status !== "running" || attached.pid !== current.pid) return false;
+              } else if (current.pid !== session.pid || current.status === "exited") {
+                return true;
+              }
+              if (current.status !== "running" || current.pid !== session.pid) return false;
+            }
+            const result = await writeInputChunk("\x1b[201~", undefined, {
+              bracketedPaste: "abort",
+              ...pidGuard,
+            });
+            if (result._tag === "Success") return true;
+            const error = squashAtomCommandFailure(result);
+            if (isTerminalProcessChanged(error)) return true;
+            if (!isAtomCommandInterrupted(result)) {
+              report(thrownErrorMessage(error, m) ?? m(msg("Failed to close interrupted paste")));
+            }
+            return false;
+          },
+          () =>
+            report(m(msg("Terminal paste interrupted. Paste again when the terminal is ready."))),
+        );
+      };
       terminal.setVisible(visibleRef.current);
       // Re-read theme changes during WASM loading, before the observer was installed.
       terminal.setTheme(terminalThemeFromApp(mount));
@@ -982,121 +1098,6 @@ function TerminalSessionViewport({
             focusIfCurrent(requestId);
             return;
         }
-      };
-
-      const canWriteInput = () => readEnvironmentScope(environmentId, AuthTerminalOperateScope);
-      const writeInputChunk = (
-        data: string,
-        kind?: "binary" | "reply",
-        options?: Pick<TerminalWriteInput, "bracketedPaste" | "plainWrite" | "expectedPid">,
-      ) =>
-        retainedTerminalWrite.current({
-          environmentId,
-          input: {
-            threadId,
-            terminalId,
-            data,
-            ...(kind === undefined ? {} : { [kind]: true }),
-            ...options,
-          },
-        });
-      const sendTerminalInput = (
-        data: string,
-        fallbackError: string,
-        kind?: "binary" | "reply",
-      ) => {
-        // The server rejects input until the shell runs, and each rejection would print an error.
-        // Input belongs to the shell and surface it was typed into; a restart the client has seen drops what is left.
-        const session = readTerminalSession();
-        const generation = writableSessionGeneration(session, hasTerminalWriteAccess());
-        const lifecycleVersion = session.lifecycleVersion;
-        if (generation === null) return;
-        const writeInput = terminalInputWriter(
-          JSON.stringify([environmentId, threadId, terminalId]),
-        );
-        let reported = false;
-        const report = (message: string) => {
-          if (reported || terminalRef.current !== terminal) return;
-          reported = true;
-          writeSystemMessage(terminal, message);
-        };
-        return writeInput(
-          data,
-          async (chunk, framing) => {
-            if (terminalRef.current !== terminal) return "not-dispatched";
-            const currentSession = appAtomRegistry.get(terminalSessionAtom);
-            if (
-              currentSession.lifecycleVersion !== lifecycleVersion ||
-              writableSessionGeneration(currentSession, canWriteInput()) !== generation
-            ) {
-              return "not-dispatched";
-            }
-            const expectedPid =
-              framing && session.supportsConditionalWrites ? session.pid : undefined;
-            if (expectedPid === null) return "not-dispatched";
-            const result = await writeInputChunk(chunk, kind, {
-              ...(kind ? {} : framing),
-              ...(expectedPid === undefined ? {} : { expectedPid }),
-            });
-            if (result._tag === "Success") return true;
-            const error = squashAtomCommandFailure(result);
-            if (isTerminalProcessChanged(error)) return "not-dispatched";
-            if (terminalRef.current === terminal && !isAtomCommandInterrupted(result)) {
-              report(thrownErrorMessage(error, m) ?? fallbackError);
-            }
-            return false;
-          },
-          // The attachment's PID stays with the paste even after the viewport detaches.
-          async (bracketed) => {
-            if (kind || session.pid === null) return true;
-            const expectedPid = session.supportsConditionalWrites ? session.pid : undefined;
-            const pidGuard = expectedPid === undefined ? {} : { expectedPid };
-            if (!bracketed) {
-              // Only releases the server's hold, which also ends when that process exits.
-              const current = appAtomRegistry.get(terminalSessionAtom);
-              if (current.lifecycleVersion !== lifecycleVersion) return true;
-              await writeInputChunk("", undefined, { plainWrite: "abort", ...pidGuard });
-              return true;
-            }
-            if (!canWriteInput()) return false;
-            if (!session.supportsConditionalWrites) {
-              const attached =
-                terminalRef.current === terminal ? appAtomRegistry.get(terminalSessionAtom) : null;
-              if (attached && attached.version > 0) {
-                if (attached.status === "closed" || attached.status === "exited") return true;
-                if (attached.pid !== null && attached.pid !== session.pid) return true;
-              }
-              const metadata = appAtomRegistry.get(
-                terminalEnvironment.metadata({ environmentId, input: null }),
-              );
-              if (!AsyncResult.isSuccess(metadata)) return false;
-              const current = metadata.value.find(
-                (item) => item.threadId === threadId && item.terminalId === terminalId,
-              );
-              if (current?.pid == null) return false;
-              if (attached) {
-                // An unguarded write needs both streams to agree the original PTY is running.
-                if (attached.status !== "running" || attached.pid !== current.pid) return false;
-              } else if (current.pid !== session.pid || current.status === "exited") {
-                return true;
-              }
-              if (current.status !== "running" || current.pid !== session.pid) return false;
-            }
-            const result = await writeInputChunk("\x1b[201~", undefined, {
-              bracketedPaste: "abort",
-              ...pidGuard,
-            });
-            if (result._tag === "Success") return true;
-            const error = squashAtomCommandFailure(result);
-            if (isTerminalProcessChanged(error)) return true;
-            if (!isAtomCommandInterrupted(result)) {
-              report(thrownErrorMessage(error, m) ?? m(msg("Failed to close interrupted paste")));
-            }
-            return false;
-          },
-          () =>
-            report(m(msg("Terminal paste interrupted. Paste again when the terminal is ready."))),
-        );
       };
 
       function handleBeforeKey(event: KeyboardEvent): boolean {
@@ -1300,6 +1301,7 @@ function TerminalSessionViewport({
     <div
       ref={attachContainer}
       tabIndex={-1}
+      data-terminal-id={terminalId}
       className="relative h-full w-full overflow-hidden bg-(--terminal-background)"
     />
   );
@@ -1544,7 +1546,7 @@ function TerminalSidebarGroup({
                   : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
               )}
             >
-              {canOperateTerminal ? (
+              {canOperateTerminal && !isProviderTerminalId(terminalId) ? (
                 <PanelTabCloseButton
                   label={closeTerminalLabel}
                   onClick={() => onCloseTerminal(terminalId)}
@@ -1785,8 +1787,9 @@ export default function ThreadTerminalDrawer({
     if (!canOperateTerminal) return;
     onNewTerminal();
   };
+  const activeTerminalClosable = !isProviderTerminalId(resolvedActiveTerminalId);
   const confirmCloseTerminal = (terminalId: string) => {
-    if (!canOperateTerminal) return;
+    if (!canOperateTerminal || isProviderTerminalId(terminalId)) return;
     const label = terminalLabelById.get(terminalId) ?? getTerminalLabel(terminalId, m);
     void confirmTerminalClose([label]).then((confirmed) => {
       if (confirmed && readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope)) {
@@ -1980,15 +1983,19 @@ export default function ThreadTerminalDrawer({
             >
               <Plus className="size-3.25" />
             </TerminalActionButton>
-            <div className="h-4 w-px bg-border/80" />
-            <TerminalActionButton
-              disabled={!canOperateTerminal}
-              className="p-1 text-foreground/90 transition-colors hover:bg-accent"
-              onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
-              label={closeTerminalActionLabel}
-            >
-              <Trash2 className="size-3.25" />
-            </TerminalActionButton>
+            {activeTerminalClosable && (
+              <>
+                <div className="h-4 w-px bg-border/80" />
+                <TerminalActionButton
+                  disabled={!canOperateTerminal}
+                  className="p-1 text-foreground/90 transition-colors hover:bg-accent"
+                  onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
+                  label={closeTerminalActionLabel}
+                >
+                  <Trash2 className="size-3.25" />
+                </TerminalActionButton>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -2055,14 +2062,16 @@ export default function ThreadTerminalDrawer({
                   >
                     <Plus className="size-3.25" />
                   </TerminalActionButton>
-                  <TerminalActionButton
-                    disabled={!canOperateTerminal}
-                    className="inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors hover:bg-accent/70"
-                    onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
-                    label={closeTerminalActionLabel}
-                  >
-                    <Trash2 className="size-3.25" />
-                  </TerminalActionButton>
+                  {activeTerminalClosable && (
+                    <TerminalActionButton
+                      disabled={!canOperateTerminal}
+                      className="inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors hover:bg-accent/70"
+                      onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
+                      label={closeTerminalActionLabel}
+                    >
+                      <Trash2 className="size-3.25" />
+                    </TerminalActionButton>
+                  )}
                 </div>
               </div>
 

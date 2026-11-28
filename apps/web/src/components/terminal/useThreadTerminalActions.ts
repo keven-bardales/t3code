@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { isProviderTerminalId } from "@t3tools/client-runtime/state/thread-execution";
 import { projectScriptCwd, projectScriptRuntimeEnv } from "@t3tools/shared/projectScripts";
 import { nextTerminalId } from "@t3tools/shared/terminalLabels";
 import { useComposerDraftStore } from "../../composerDraftStore";
@@ -119,6 +120,8 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
   /** Ends a session and deletes its history. A failed close falls back to typing `exit`. */
   const closeTerminalSession = (terminalId: string, target = threadRef) => {
     if (!target || !readEnvironmentScope(target.environmentId, AuthTerminalOperateScope)) return;
+    // The provider owns its terminal; the fallback would type `exit` into the agent.
+    if (isProviderTerminalId(terminalId)) return;
     const environmentId = target.environmentId;
     const threadId = target.threadId;
     void holdTerminalIdWhileClosing(target, terminalId, async () => {

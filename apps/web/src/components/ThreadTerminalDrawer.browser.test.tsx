@@ -31,6 +31,8 @@ const fixture = vi.hoisted(() => ({
   pressKey: null as ((event: KeyboardEvent) => boolean) | null,
   writes: [] as Array<{ threadId: string; data: string; expectedPid?: number }>,
   messages: [] as string[],
+  // Set when the running app enabled focus reporting, as the Claude TUI does.
+  reportsFocus: false,
   resetSessions: () => {},
   terminalMetadata: (
     _environmentId: EnvironmentId,
@@ -66,6 +68,9 @@ const fakeSurface: object = new Proxy(
   {
     input: document.createElement("textarea"),
     write: (data: string) => fixture.messages.push(data),
+    focus: () => {
+      if (fixture.reportsFocus) fixture.surfaceOptions.at(-1)!.onData("[I");
+    },
     // The real surface re-reports its measured grid.
     resendSize: () => {
       const size = fixture.reportedSize;
@@ -259,16 +264,22 @@ function Drawer(props: {
   cwd?: string;
   onCloseTerminal: (terminalId: string, threadRef?: ScopedThreadRef) => void;
   keybindings?: ResolvedKeybindingsConfig;
+  terminalIds?: string[];
+  activeTerminalId?: string;
 }) {
+  const terminalIds = props.terminalIds ?? ["term-1"];
   return (
     <ThreadTerminalDrawer
       threadRef={props.threadRef}
       threadId={props.threadRef.threadId}
       cwd={props.cwd ?? "/repo"}
       height={240}
-      terminalIds={["term-1"]}
-      activeTerminalId="term-1"
-      terminalGroups={[{ id: "group-1", terminalIds: ["term-1"] }]}
+      terminalIds={terminalIds}
+      activeTerminalId={props.activeTerminalId ?? "term-1"}
+      terminalGroups={terminalIds.map((terminalId) => ({
+        id: `group-${terminalId}`,
+        terminalIds: [terminalId],
+      }))}
       activeTerminalGroupId="group-1"
       onSplitTerminal={() => {}}
       onSplitTerminalVertical={() => {}}
@@ -301,6 +312,7 @@ function setup(originalStatus: "starting" | "exited" = "exited") {
   fixture.pressKey = null;
   fixture.writes = [];
   fixture.messages = [];
+  fixture.reportsFocus = false;
   fixture.surfaceOptions = [];
   fixture.reportedSize = null;
   fixture.runResize = () => Promise.resolve(AsyncResult.success(undefined));
@@ -336,6 +348,35 @@ it("drops input until the shell runs instead of failing a write for every key", 
     { threadId: original.threadId, data: "ready" },
     { threadId: original.threadId, data: "\u000c" },
   ]);
+});
+
+it("sends the focus report of a terminal focused while it was created", async () => {
+  const { other: threadRef } = setup();
+  fixture.reportsFocus = true;
+  await using screen = await render(<Drawer threadRef={threadRef} onCloseTerminal={() => {}} />);
+  screen.container.querySelector<HTMLElement>("div[tabindex='-1']")!.focus();
+  await act(async () => {
+    fixture.pendingSurfaces.shift()?.();
+  });
+  expect(screen.container.textContent).not.toContain("Close and reopen the terminal");
+  expect(fixture.writes).toEqual([{ threadId: threadRef.threadId, data: "[I" }]);
+});
+
+it("offers no way to close the provider's terminal", async () => {
+  const { other: threadRef } = setup();
+  const onCloseTerminal = vi.fn();
+  await using screen = await render(
+    <Drawer
+      threadRef={threadRef}
+      onCloseTerminal={onCloseTerminal}
+      terminalIds={["term-1", "provider-claude"]}
+      activeTerminalId="provider-claude"
+    />,
+  );
+  const closeLabels = [...screen.container.querySelectorAll("button[aria-label^='Close']")].map(
+    (button) => button.getAttribute("aria-label"),
+  );
+  expect(closeLabels).toEqual(["Close Terminal 1"]);
 });
 
 it("closes an exited terminal on its own thread after navigating to one reusing its ID", async () => {

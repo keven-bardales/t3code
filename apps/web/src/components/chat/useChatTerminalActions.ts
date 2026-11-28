@@ -25,6 +25,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { isProviderTerminalId } from "@t3tools/client-runtime/state/thread-execution";
 import { MAX_TERMINALS_PER_GROUP } from "../../types";
 import {
   selectThreadRightPanelState,
@@ -58,6 +59,13 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 const SCRIPT_TERMINAL_COLS = 120;
 const SCRIPT_TERMINAL_ROWS = 30;
+
+function focusedTerminalId() {
+  const active = document.activeElement;
+  return active instanceof HTMLElement
+    ? (active.closest<HTMLElement>("[data-terminal-id]")?.dataset.terminalId ?? null)
+    : null;
+}
 
 export interface TerminalLaunchContext {
   threadId: ThreadId;
@@ -200,7 +208,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   };
   const createNewTerminalStable = useStableCallback(createNewTerminal);
   const closeTerminal = (terminalId: string) => {
-    if (!hasTerminalWriteAccess() || !activeThreadRef) return;
+    if (!hasTerminalWriteAccess() || !activeThreadRef || isProviderTerminalId(terminalId)) return;
     terminalActions.closeTerminalSession(terminalId, activeThreadRef);
     storeCloseTerminal(activeThreadRef, terminalId);
     focusActiveDrawerTerminal(activeThreadRef);
@@ -382,6 +390,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   const activatePanelTerminalStable = useStableCallback(activatePanelTerminal);
   const closePanelTerminal = (terminalId: string, target = activeThreadRef) => {
     if (!target || !readEnvironmentScope(target.environmentId, AuthTerminalOperateScope)) return;
+    if (isProviderTerminalId(terminalId)) return;
     const store = useRightPanelStore.getState();
     const surface = selectThreadRightPanelState(store.byThreadKey, target).surfaces.find(
       (entry) => entry.kind === "terminal" && entry.terminalIds.includes(terminalId),
@@ -394,7 +403,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   };
   const closePanelTerminalStable = useStableCallback(closePanelTerminal);
   const requestCloseTerminal = (terminalId: string) => {
-    if (!hasTerminalWriteAccess()) return;
+    if (!hasTerminalWriteAccess() || isProviderTerminalId(terminalId)) return;
     const label = activeTerminalLabelsById.get(terminalId) ?? getTerminalLabel(terminalId, m);
     void confirmTerminalClose([label]).then((confirmed) => {
       if (confirmed && readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
@@ -404,7 +413,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
   };
   const requestCloseTerminalStable = useStableCallback(requestCloseTerminal);
   const requestClosePanelTerminal = (terminalId: string) => {
-    if (!hasTerminalWriteAccess()) return;
+    if (!hasTerminalWriteAccess() || isProviderTerminalId(terminalId)) return;
     const label = activeTerminalLabelsById.get(terminalId) ?? getTerminalLabel(terminalId, m);
     void confirmTerminalClose([label]).then((confirmed) => {
       if (confirmed && readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
@@ -449,6 +458,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
     },
     "terminal.close": ({ terminalFocusOwner }) => {
       if (!hasTerminalWriteAccess()) return false;
+      // A focused provider terminal swallows the chord instead of closing another terminal.
+      if (isProviderTerminalId(focusedTerminalId() ?? "")) return;
       if (terminalFocusOwner === "right-panel" && activeRightPanelSurface?.kind === "terminal") {
         requestClosePanelTerminal(activeRightPanelSurface.activeTerminalId);
         return;

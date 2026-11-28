@@ -3783,4 +3783,156 @@ it.layer(
       expect(missingEvents).toEqual([]);
     }),
   );
+
+  const PROVIDER_TERMINAL_ID = "provider-claude";
+  const programInput = (overrides: Record<string, unknown> = {}) => ({
+    threadId: "thread-1",
+    terminalId: PROVIDER_TERMINAL_ID,
+    cwd: process.cwd(),
+    env: { T3_CLAUDE_HOOK_TOKEN: "hook-token", CLAUDE_CONFIG_DIR: "/claude-home" },
+    command: "/opt/claude/bin/claude",
+    args: ["--session-id", "11111111-1111-4111-8111-111111111111"],
+    label: "Claude",
+    cols: 100,
+    rows: 24,
+    ...overrides,
+  });
+
+  it.effect(
+    "provider terminal: openProgram spawns the given command and env without shell candidates",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          shellResolver: () => "/bin/zsh",
+          env: { SHELL: "/bin/zsh", PATH: "/usr/bin" },
+        });
+        const { snapshot, pid } = yield* manager.openProgram(programInput());
+
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+        expect(ptyAdapter.spawnInputs[0]).toMatchObject({
+          shell: "/opt/claude/bin/claude",
+          args: ["--session-id", "11111111-1111-4111-8111-111111111111"],
+          cwd: process.cwd(),
+        });
+        expect(ptyAdapter.spawnInputs[0]?.env).toEqual({
+          T3_CLAUDE_HOOK_TOKEN: "hook-token",
+          CLAUDE_CONFIG_DIR: "/claude-home",
+        });
+        expect(pid).toBe(ptyAdapter.processes[0]?.pid);
+        expect(snapshot).toMatchObject({
+          threadId: "thread-1",
+          terminalId: PROVIDER_TERMINAL_ID,
+          status: "running",
+        });
+      }),
+  );
+
+  it.effect(
+    "provider terminal: refuses a client close of a provider terminal and keeps the process alive",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        yield* manager.openProgram(programInput());
+
+        const error = yield* manager
+          .close({ threadId: "thread-1", terminalId: PROVIDER_TERMINAL_ID })
+          .pipe(Effect.flip);
+
+        expect(error).toMatchObject({
+          _tag: "TerminalProviderOwnedError",
+          threadId: "thread-1",
+          terminalId: PROVIDER_TERMINAL_ID,
+        });
+        expect(ptyAdapter.processes[0]?.killed).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "provider terminal: closing every thread terminal skips provider terminals unless asked",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        yield* manager.open(openInput());
+        yield* manager.openProgram(programInput());
+        const [shell, program] = ptyAdapter.processes;
+
+        yield* manager.close({ threadId: "thread-1" });
+        expect(shell?.killed).toBe(true);
+        expect(program?.killed).toBe(false);
+
+        yield* manager.close({ threadId: "thread-1" }, { includeProviderOwned: true });
+        expect(program?.killed).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "provider terminal: never spawns a shell when a client opens or attaches to a provider terminal",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const exited = yield* Deferred.make<void>();
+        const unsubscribeEvents = yield* manager.subscribe((event) =>
+          event.type === "exited"
+            ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribeEvents));
+        yield* manager.openProgram(programInput());
+
+        const reopened = yield* manager.open(openInput({ terminalId: PROVIDER_TERMINAL_ID }));
+        expect(reopened).toMatchObject({ terminalId: PROVIDER_TERMINAL_ID, status: "running" });
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+
+        ptyAdapter.processes[0]?.emitExit({ exitCode: 0, signal: 0 });
+        yield* Deferred.await(exited);
+
+        const attachEvents = yield* Ref.make<ReadonlyArray<TerminalAttachStreamEvent>>([]);
+        const unsubscribe = yield* manager.attachStream(
+          { ...openInput({ terminalId: PROVIDER_TERMINAL_ID }), restartIfNotRunning: true },
+          (event) => Ref.update(attachEvents, (events) => [...events, event]),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+        yield* manager.open(openInput({ terminalId: PROVIDER_TERMINAL_ID }));
+
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+        expect(yield* Ref.get(attachEvents)).toEqual([
+          { type: "snapshot", snapshot: expect.objectContaining({ status: "exited" }) },
+        ]);
+      }),
+  );
+
+  it.effect("provider terminal: idle and settle cleanup leave provider terminals running", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        processTable: Effect.succeed([
+          { pid: 9000, ppid: 1, name: "claude" },
+          { pid: 100, ppid: 9000, name: "node" },
+        ]),
+      }).pipe(Effect.provide(layerWithHostPlatform("linux")));
+      yield* manager.openProgram(programInput());
+
+      expect(yield* manager.hasActiveSubprocess({ threadId: "thread-1" })).toBe(false);
+      yield* manager.closeIdle({ threadId: "thread-1" });
+      yield* manager.closeOnSettle({ threadId: "thread-1" });
+
+      expect(ptyAdapter.processes[0]?.killed).toBe(false);
+    }),
+  );
+
+  it.effect("provider terminal: closeProgram ends the provider process and keeps its history", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      yield* manager.openProgram(programInput());
+      const program = ptyAdapter.processes[0]!;
+      program.onKill = () => program.emitExit({ exitCode: 0, signal: 0 });
+      program.emitData("claude output\n");
+
+      yield* manager.closeProgram("thread-1", PROVIDER_TERMINAL_ID);
+
+      expect(program.killed).toBe(true);
+      const snapshot = yield* manager.open(openInput({ terminalId: PROVIDER_TERMINAL_ID }));
+      expect(snapshot.history).toContain("claude output");
+      expect(ptyAdapter.spawnInputs).toHaveLength(1);
+    }),
+  );
 });

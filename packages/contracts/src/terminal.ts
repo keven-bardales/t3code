@@ -624,6 +624,18 @@ export class TerminalProcessChangedError extends Schema.TaggedError<TerminalProc
   {},
 ) {}
 
+export class TerminalProviderOwnedError extends Schema.TaggedError<TerminalProviderOwnedError>()(
+  "TerminalProviderOwnedError",
+  {
+    threadId: Schema.String,
+    terminalId: Schema.String,
+  },
+) {
+  override get message() {
+    return `Terminal is owned by its provider session for thread: ${this.threadId}, terminal: ${this.terminalId}`;
+  }
+}
+
 export const TerminalError = Schema.Union([
   TerminalCwdError,
   TerminalHistoryError,
@@ -631,6 +643,7 @@ export const TerminalError = Schema.Union([
   TerminalProviderInstanceNotFoundError,
   TerminalProviderEnvironmentError,
   TerminalNotRunningError,
+  TerminalProviderOwnedError,
   TerminalProcessChangedError,
   TerminalWriteError,
   TerminalResizeError,

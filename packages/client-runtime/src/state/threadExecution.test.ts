@@ -29,6 +29,7 @@ import {
   deriveLatestThreadRun,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
+  deriveProviderInteractiveTerminal,
   deriveResumableRunId,
   deriveRunlessWorkStartedAt,
   deriveThreadActivityRun,
@@ -154,6 +155,73 @@ describe("thread execution presentation", () => {
       }),
     ).toEqual([]);
     expect(deriveProviderExtensionStatuses(null)).toEqual([]);
+  });
+
+  it("offers the interactive terminal of the selected provider's latest session until it stops", () => {
+    const instanceId = v2Projection.thread.modelSelection.instanceId;
+    const providerThreadId = ProviderThreadId.make("terminal-thread");
+    const sessionId = ProviderSessionId.make("terminal-session");
+    const interactiveTerminal = { terminalId: "provider-claude" };
+    const live = {
+      id: sessionId,
+      providerInstanceId: instanceId,
+      status: "running" as const,
+      interactiveTerminal,
+    };
+    const projection = {
+      thread: { ...v2Projection.thread, activeProviderThreadId: providerThreadId },
+      providerThreads: [
+        { id: providerThreadId, providerSessionId: sessionId, providerInstanceId: instanceId },
+      ],
+      providerSessions: [live],
+    };
+
+    expect(deriveProviderInteractiveTerminal(projection)).toEqual(interactiveTerminal);
+    expect(
+      deriveProviderInteractiveTerminal({
+        ...projection,
+        providerSessions: [{ ...live, status: "stopped" as const }],
+      }),
+    ).toBeNull();
+    expect(
+      deriveProviderInteractiveTerminal({
+        ...projection,
+        providerSessions: [
+          { id: sessionId, providerInstanceId: instanceId, status: "ready" as const },
+        ],
+      }),
+    ).toBeNull();
+    // A relaunch starts a new session before the provider thread points at it.
+    const relaunching = {
+      ...live,
+      id: ProviderSessionId.make("relaunching"),
+      status: "starting" as const,
+      startupPhase: "terminal_input",
+    };
+    expect(
+      deriveProviderInteractiveTerminal({
+        ...projection,
+        providerSessions: [{ ...live, status: "stopped" as const }, relaunching],
+      }),
+    ).toEqual(interactiveTerminal);
+    expect(
+      deriveProviderInteractiveTerminal({
+        ...projection,
+        thread: { ...projection.thread, activeProviderThreadId: null },
+        providerThreads: [],
+        providerSessions: [{ ...relaunching, status: "error" as const }],
+      }),
+    ).toEqual(interactiveTerminal);
+    expect(
+      deriveProviderInteractiveTerminal({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          modelSelection: { instanceId: ProviderInstanceId.make("other"), model: "default" },
+        },
+      }),
+    ).toBeNull();
+    expect(deriveProviderInteractiveTerminal(null)).toBeNull();
   });
 
   it("derives the current root failure without inheriting errors from children or previous runs", () => {
@@ -429,6 +497,12 @@ describe("thread execution presentation", () => {
         providerSessions: [{ ...session, startupPhase: "plugins" }],
       })?.providerStartingLabel,
     ).toBe("Loading Claude plugins");
+    expect(
+      deriveThreadActivityRun({
+        ...starting,
+        providerSessions: [{ ...session, startupPhase: "terminal_input" }],
+      })?.providerStartingLabel,
+    ).toBe("Claude is waiting for you in the terminal");
     expect(
       deriveThreadActivityRun({
         ...starting,

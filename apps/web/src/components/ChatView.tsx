@@ -95,6 +95,7 @@ import {
   canResumeThread,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
+  deriveProviderInteractiveTerminal,
   deriveReportedModelSelection,
   deriveResumableRunId,
   formatModelSelectionEffort,
@@ -407,6 +408,7 @@ import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { observeResize } from "~/lib/observeResize";
 import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
 import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
+import { ProviderThreadTerminalView } from "./PersistentThreadTerminals";
 import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
@@ -898,6 +900,15 @@ export default function ChatView(props: ChatViewProps) {
     serverProjection === null ? null : deriveRunlessWorkStartedAt(serverProjection);
   const providerSubagentStatus =
     serverProjection === null ? null : deriveProviderSubagentStatus(serverProjection);
+  const providerTerminal = deriveProviderInteractiveTerminal(serverProjection);
+  const providerTerminalShown =
+    providerTerminal !== null && terminalUiState.mainView === "terminal";
+  const providerTerminalAwaitsAnswer =
+    providerTerminal !== null &&
+    !providerTerminalShown &&
+    serverProjection !== null &&
+    pendingProviderStartup(serverProjection, serverProjection.thread.modelSelection.instanceId)
+      ?.phase === "terminal_input";
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";
@@ -1748,6 +1759,10 @@ export default function ChatView(props: ChatViewProps) {
     followUpSent: timelineMessages.filter((message) => message.role === "user").length > 1,
   });
   const onCancelWorktreeSetupStable = useStableCallback(() => void cancelWorktreeSetup());
+  const setTerminalMainView = useTerminalUiStateStore((state) => state.setMainView);
+  const showProviderTerminalStable = useStableCallback(() => {
+    if (activeThreadRef) setTerminalMainView(activeThreadRef, "terminal");
+  });
   const [dockedDraftHeroThreadKey, setDockedDraftHeroThreadKey] = useState<string | null>(null);
   const draftHeroDockRequested =
     activeThreadKey !== null && dockedDraftHeroThreadKey === activeThreadKey;
@@ -3629,11 +3644,24 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              providerTerminal={providerTerminal}
             />
           </header>
         )}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1">
+        {providerTerminal !== null && providerTerminalShown && activeThreadRef ? (
+          <div className="relative flex min-h-0 min-w-0 flex-1">
+            <ProviderThreadTerminalView
+              threadRef={activeThreadRef}
+              terminalId={providerTerminal.terminalId}
+              keybindings={keybindings}
+              onAddTerminalContext={addTerminalContextToDraftStable}
+            />
+          </div>
+        ) : null}
+        <div
+          className={cn("relative flex min-h-0 min-w-0 flex-1", providerTerminalShown && "hidden")}
+        >
           <ThreadFindCanvas
             findOptions={{
               skills: timelineSkills,
@@ -3721,6 +3749,9 @@ export default function ChatView(props: ChatViewProps) {
                     providerStartingRun?.providerStartingLabelMsg
                       ? (providerStartingRun.providerStarting ?? null)
                       : null
+                  }
+                  onOpenProviderTerminal={
+                    providerTerminalAwaitsAnswer ? showProviderTerminalStable : null
                   }
                   worktreeSetup={worktreeSetup}
                   onCancelWorktreeSetup={onCancelWorktreeSetupStable}
@@ -4251,6 +4282,7 @@ export default function ChatView(props: ChatViewProps) {
             closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
             keybindings={keybindings}
             onAddTerminalContext={addTerminalContextToDraftStable}
+            activeProviderTerminalId={providerTerminal?.terminalId ?? null}
           />
         )}
       </div>

@@ -31,6 +31,7 @@ interface ChatTerminalDrawersProps {
   readonly closeShortcutLabel: string | undefined;
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly onAddTerminalContext: (selection: TerminalContextSelection) => void;
+  readonly activeProviderTerminalId: string | null;
 }
 
 /**
@@ -102,6 +103,9 @@ export function ChatTerminalDrawers(props: ChatTerminalDrawersProps) {
       closeShortcutLabel={props.closeShortcutLabel}
       keybindings={props.keybindings}
       onAddTerminalContext={props.onAddTerminalContext}
+      providerTerminalId={
+        mountedThreadKey === activeThreadKey ? props.activeProviderTerminalId : null
+      }
     />
   ));
 }

@@ -453,6 +453,40 @@ function dedupeSlashCommands(
   return [...commandsByName.values()];
 }
 
+// The TUI runs these itself and the SDK never lists them. Commands that would switch the
+// session, model or permission mode under T3 (/clear, /resume, /model, /plan) are left out.
+const CLAUDE_TERMINAL_SLASH_COMMANDS: ReadonlyArray<ServerProviderSlashCommand> = [
+  { name: "status", description: "Show version, account, model, MCP servers, and setup warnings" },
+  { name: "context", description: "Show what fills the context" },
+  { name: "usage", description: "Show session cost, plan usage, and activity stats" },
+  { name: "config", description: "Open settings" },
+  { name: "doctor", description: "Check the Claude Code installation" },
+  { name: "help", description: "Show help and available commands" },
+  { name: "mcp", description: "Manage MCP servers" },
+  { name: "hooks", description: "View hook configurations for tool events" },
+  { name: "memory", description: "Edit CLAUDE.md files and memory settings" },
+  { name: "permissions", description: "Manage allow and deny tool permission rules" },
+  { name: "skills", description: "List available skills" },
+  { name: "add-dir", description: "Add a working directory" },
+  { name: "export", description: "Export this session to a file or clipboard" },
+  { name: "ide", description: "Manage IDE integrations and show status" },
+  { name: "statusline", description: "Set up the status line" },
+  { name: "theme", description: "Change the theme" },
+  { name: "release-notes", description: "View release notes" },
+  { name: "version", description: "Show this session's version" },
+];
+
+function claudeSlashCommands(
+  claudeSettings: ClaudeSettings,
+  probed: ReadonlyArray<ServerProviderSlashCommand>,
+): ReadonlyArray<ServerProviderSlashCommand> {
+  return dedupeSlashCommands([
+    COMPACT_SLASH_COMMAND,
+    ...probed,
+    ...(claudeSettings.launchMode === "terminal" ? CLAUDE_TERMINAL_SLASH_COMMANDS : []),
+  ]);
+}
+
 function waitForAbortSignal(signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
     return Promise.resolve();
@@ -658,10 +692,7 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   return {
     ...machineSnapshot,
     skills,
-    slashCommands: dedupeSlashCommands([
-      COMPACT_SLASH_COMMAND,
-      ...(capabilities?.slashCommands ?? []),
-    ]),
+    slashCommands: claudeSlashCommands(claudeSettings, capabilities?.slashCommands ?? []),
     slashCommandsPending: cwdExists && !capabilities,
   };
 });
@@ -803,8 +834,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     capabilities?.effortCapSources ?? [],
   );
   const skills = yield* discoverClaudeSkills(claudeSettings, cwd, resolvedEnvironment);
-  const slashCommands = [COMPACT_SLASH_COMMAND, ...(capabilities?.slashCommands ?? [])];
-  const dedupedSlashCommands = dedupeSlashCommands(slashCommands);
+  const dedupedSlashCommands = claudeSlashCommands(
+    claudeSettings,
+    capabilities?.slashCommands ?? [],
+  );
 
   if (!capabilities) {
     return buildServerProvider({

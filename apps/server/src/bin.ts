@@ -57,6 +57,11 @@ if (
     // Single executables host the launcher here; other builds run it with `node -e`.
     const { run } = await import("@effect/platform-node-shared/NodeChildProcessProxy");
     run();
+  } else if (process.argv[2] === "__claude-hook-bridge") {
+    const { runClaudeHookBridge } = await import("./cli/claudeHookBridge.ts");
+    await runClaudeHookBridge(process.argv.slice(3));
+    // A pooled keep-alive socket would otherwise hold the hook open after the reply.
+    process.exit(0);
   } else {
     const { runCliCommand } = await loadCliMain();
     await runCliCommand();

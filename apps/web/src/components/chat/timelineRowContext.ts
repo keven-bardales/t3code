@@ -117,6 +117,8 @@ export interface TimelineRowActivityState {
   isPreparingWorktree: boolean;
   providerStartingLabel: string | null;
   providerStarting: NonNullable<ThreadRunSummary["providerStarting"]> | null;
+  /** Set while the provider's startup waits for an answer in its interactive terminal. */
+  onOpenProviderTerminal: (() => void) | null;
   latestRunId: RunId | null;
   backgroundWorktreeSetup: WorktreeSetupSnapshot | null;
   liveAnswerPreview: string | null;

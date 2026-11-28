@@ -68,7 +68,7 @@ export const layer = Layer.effect(
         threadId: string,
       ) {
         return terminals
-          .close({ threadId, deleteHistory: true })
+          .close({ threadId, deleteHistory: true }, { includeProviderOwned: true })
           .pipe(
             Effect.mapError(
               (cause) => new ResourceCleanupError({ operation: "terminal", threadId, cause }),

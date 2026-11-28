@@ -13067,5 +13067,14 @@
   "0d50b5bfe7151ece": "Datei konnte nicht heruntergeladen werden",
   "eb1fd384ad5919dd": "Interne Notiz",
   "b45f0b467e9406d0": "Dem Kunden antworten",
-  "d454bfdeea6f1129": "Vorschau öffnen"
+  "d454bfdeea6f1129": "Vorschau öffnen",
+  "e8849258f79ed34d": "{provider} wartet im Terminal auf dich",
+  "42b926e0785607db": "Thread-Ansicht",
+  "e39e3cb44c2389ab": "Chat",
+  "e991ca8de9b3c2fb": "Terminal",
+  "4739ba0e76d1e30a": "Startmodus",
+  "edd811d9b421121a": "Terminal führt die claude-CLI aus, die du im Terminal verwendest; der Chat aktualisiert sich pro Nachrichtenblock.",
+  "0716b3889180e8fe": "Agent SDK",
+  "8df12b7d639f419b": "Interaktives Terminal",
+  "0102712fce36a39a": "Terminal öffnen"
 }

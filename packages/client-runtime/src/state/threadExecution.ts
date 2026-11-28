@@ -83,40 +83,77 @@ function sessionNeedsLaunch(session: Pick<OrchestrationV2ProviderSession, "statu
 const EMPTY_EXTENSION_STATUSES: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]> =
   [];
 
-/** Only the selected provider's current session can supply transient extension status. */
-export function deriveProviderExtensionStatuses(
-  projection:
-    | (Pick<ThreadStructure, "thread"> & {
-        readonly providerThreads: ReadonlyArray<
-          Pick<
-            ThreadStructure["providerThreads"][number],
-            "id" | "providerSessionId" | "providerInstanceId"
-          >
-        >;
-        readonly providerSessions: ReadonlyArray<
-          Pick<
-            OrchestrationV2ProviderSession,
-            "id" | "providerInstanceId" | "status" | "extensionStatuses"
-          >
-        >;
-      })
-    | null,
-) {
-  if (projection === null) return EMPTY_EXTENSION_STATUSES;
+type SelectedProviderSessionProjection<Session> = Pick<ThreadStructure, "thread"> & {
+  readonly providerThreads: ReadonlyArray<
+    Pick<
+      ThreadStructure["providerThreads"][number],
+      "id" | "providerSessionId" | "providerInstanceId"
+    >
+  >;
+  readonly providerSessions: ReadonlyArray<Session>;
+};
+
+/** The selected provider's current session, unless it has stopped. */
+function selectedLiveProviderSession<
+  Session extends Pick<OrchestrationV2ProviderSession, "id" | "providerInstanceId" | "status">,
+>(projection: SelectedProviderSessionProjection<Session>) {
   const instanceId = projection.thread.modelSelection.instanceId;
   const activeThread = projection.providerThreads.find(
     (thread) => thread.id === projection.thread.activeProviderThreadId,
   );
   if (activeThread !== undefined && activeThread.providerInstanceId !== instanceId)
-    return EMPTY_EXTENSION_STATUSES;
+    return undefined;
   const session = projection.providerSessions.findLast(
     (session) =>
       session.providerInstanceId === instanceId &&
       (activeThread === undefined || session.id === activeThread.providerSessionId),
   );
-  return session === undefined || session.status === "stopped"
-    ? EMPTY_EXTENSION_STATUSES
-    : (session.extensionStatuses ?? EMPTY_EXTENSION_STATUSES);
+  return session?.status === "stopped" ? undefined : session;
+}
+
+/** Only the selected provider's current session can supply transient extension status. */
+export function deriveProviderExtensionStatuses(
+  projection: SelectedProviderSessionProjection<
+    Pick<
+      OrchestrationV2ProviderSession,
+      "id" | "providerInstanceId" | "status" | "extensionStatuses"
+    >
+  > | null,
+) {
+  if (projection === null) return EMPTY_EXTENSION_STATUSES;
+  return selectedLiveProviderSession(projection)?.extensionStatuses ?? EMPTY_EXTENSION_STATUSES;
+}
+
+/**
+ * The interactive terminal of the selected provider's latest session, the one a `Terminal` view
+ * shows. A starting session counts: its startup dialogs are answered there, and a relaunch starts
+ * before the provider thread points at the new session.
+ */
+export function deriveProviderInteractiveTerminal(
+  projection: SelectedProviderSessionProjection<
+    Pick<
+      OrchestrationV2ProviderSession,
+      "id" | "providerInstanceId" | "status" | "interactiveTerminal"
+    >
+  > | null,
+) {
+  if (projection === null) return null;
+  const instanceId = projection.thread.modelSelection.instanceId;
+  const activeThread = projection.providerThreads.find(
+    (thread) => thread.id === projection.thread.activeProviderThreadId,
+  );
+  if (activeThread !== undefined && activeThread.providerInstanceId !== instanceId) return null;
+  const session = projection.providerSessions.findLast(
+    (candidate) => candidate.providerInstanceId === instanceId,
+  );
+  return session?.status === "stopped" ? null : (session?.interactiveTerminal ?? null);
+}
+
+const PROVIDER_TERMINAL_ID_PREFIX = "provider-";
+
+/** Provider-owned terminals run a provider's CLI; the server refuses to close them. */
+export function isProviderTerminalId(terminalId: string) {
+  return terminalId.startsWith(PROVIDER_TERMINAL_ID_PREFIX);
 }
 
 function latestMatchingRun(
@@ -147,6 +184,8 @@ function providerStartingPhase(phase: string | undefined, provider: string) {
       return msg("Resuming {provider} session", { provider });
     case "connecting":
       return msg("Connecting to {provider}", { provider });
+    case "terminal_input":
+      return msg("{provider} is waiting for you in the terminal", { provider });
     default:
       return msg("Starting {provider}", { provider });
   }

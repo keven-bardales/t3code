@@ -804,6 +804,13 @@ const InstanceIdleCompaction = Schema.Literals(
   INSTANCE_IDLE_COMPACTION_MODES.map((mode) => mode.value),
 );
 
+const CLAUDE_LAUNCH_MODES = [
+  { value: "sdk", label: "Agent SDK" },
+  { value: "terminal", label: "Interactive terminal" },
+] as const;
+export const ClaudeLaunchMode = Schema.Literals(CLAUDE_LAUNCH_MODES.map((mode) => mode.value));
+export type ClaudeLaunchMode = typeof ClaudeLaunchMode.Type;
+
 export const ClaudeSettings = makeProviderSettingsSchema(
   {
     enabled: Schema.Boolean.pipe(
@@ -815,6 +822,19 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         title: "Binary path",
         description: "Path to the Claude binary used by this instance.",
         providerSettingsForm: { placeholder: "claude", clearWhenEmpty: "omit" },
+      }),
+    ),
+    launchMode: ClaudeLaunchMode.pipe(
+      Schema.withDecodingDefault(Effect.succeed("sdk" as const)),
+      Schema.annotateKey({
+        title: "Launch mode",
+        description:
+          "Terminal runs the claude CLI you use in a terminal; chat updates per message block.",
+        providerSettingsForm: {
+          control: "select",
+          options: CLAUDE_LAUNCH_MODES,
+          clearWhenEmpty: "omit",
+        },
       }),
     ),
     homePath: TrimmedString.pipe(
@@ -870,7 +890,14 @@ export const ClaudeSettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["binaryPath", "homePath", "autoCompactWindow", "idleCompaction", "launchArgs"],
+    order: [
+      "binaryPath",
+      "launchMode",
+      "homePath",
+      "autoCompactWindow",
+      "idleCompaction",
+      "launchArgs",
+    ],
   },
 );
 export type ClaudeSettings = typeof ClaudeSettings.Type;

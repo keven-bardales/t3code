@@ -54,6 +54,27 @@ describe("terminalUiStateStore actions", () => {
     ]);
   });
 
+  it("keeps the main view per thread, also when its last drawer terminal closes", () => {
+    const store = useTerminalUiStateStore.getState();
+    expect(layout().mainView).toBe("chat");
+
+    store.setMainView(THREAD_REF, "terminal");
+    expect(layout().mainView).toBe("terminal");
+    expect(
+      selectThreadTerminalUiState(
+        useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+        OTHER_THREAD_REF,
+      ).mainView,
+    ).toBe("chat");
+
+    store.newTerminal(THREAD_REF, "terminal-2");
+    store.closeTerminal(THREAD_REF, "terminal-2");
+    expect(layout().mainView).toBe("terminal");
+
+    store.setMainView(THREAD_REF, "chat");
+    expect(useTerminalUiStateStore.getState().terminalUiStateByThreadKey).toEqual({});
+  });
+
   it("keeps state isolated per environment when raw thread ids collide", () => {
     const store = useTerminalUiStateStore.getState();
     store.setTerminalOpen(THREAD_REF, true);

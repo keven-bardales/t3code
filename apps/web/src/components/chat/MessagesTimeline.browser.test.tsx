@@ -542,6 +542,17 @@ describe("MessagesTimeline work rows", () => {
   });
 });
 
+it("opens the provider terminal from a startup that waits for an answer there", async () => {
+  const onOpenProviderTerminal = vi.fn();
+  await using screen = await renderTimeline([message("list the files here")], {
+    isWorking: true,
+    providerStartingLabel: "Claude is waiting for you in the terminal",
+    onOpenProviderTerminal,
+  });
+  await click(screen.button("Open terminal"));
+  expect(onOpenProviderTerminal).toHaveBeenCalledOnce();
+});
+
 describe("MessagesTimeline messages", () => {
   it("settles when equally long messages have very different rendered heights", async () => {
     const props = baseProps();

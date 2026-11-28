@@ -17,6 +17,23 @@ Add a second Claude instance in **Settings → Providers** (or **Add Claude acco
 - Put API keys and endpoint overrides in **Environment variables** (not **Launch arguments**).
 - Paths in `--settings` and `--append-system-prompt-file` expand `~` to the server's home directory; other relative paths resolve from the thread's workspace.
 
+## Terminal launch mode
+
+Terminal mode runs the same interactive `claude` CLI you use in a terminal instead of the Agent SDK. Your CLAUDE.md, settings, skills, and plugins load exactly as they do there, and token use matches a terminal session.
+
+To turn it on, add a Claude instance in **Settings → Providers** and set **Launch mode** to **Interactive terminal**. Threads on that instance get a **Chat | Terminal** switch in the header. Both views drive the same `claude` process, so you can type in either one.
+
+- **Chat updates per message block.** Each reply, thought, or tool call appears once Claude finishes it, so chat never streams word by word. The **Terminal** view shows output live, as it is written.
+- **Model and effort** come from the model picker, as in SDK mode. Changing either between turns restarts `claude` on the same conversation; the change takes effect on your next message.
+- **Folder trust and CLAUDE.md imports.** The first time Claude runs in a folder, it asks in the terminal whether to trust it; a worktree of a project you already trust does not ask. If the project's CLAUDE.md imports files from outside the project, it also asks once whether to allow them. While a question is open, the thread says Claude is waiting for you in the terminal, and your message is sent once you answer. Switch to **Terminal** and answer.
+- **Slash commands** sent from chat run in the CLI. Commands that print a result, such as `/context`, show it in chat. Commands that open a panel, such as `/status` or `/cost`, end the turn with a note to look in the **Terminal** view.
+- **Approvals** appear in chat as usual; you can also answer them in the terminal. **Always allow this session** passes Claude Code's own suggested rule, so it stops asking for the same thing until `claude` restarts.
+- **Notifications.** When Claude waits for something only the terminal can show, such as a question from an MCP server, the turn shows "Claude is waiting for input in the terminal." Other Claude Code notifications appear in the turn as they arrive.
+- **Prompts typed in the terminal** show up in chat as a new run. Sending from chat clears any unsent text in the terminal's input first.
+- **Usage limits.** A turn that stops on a rate limit fails as a usage limit, and the provider's usage readout refreshes.
+- **Not available in this mode:** rollback, forks, steering a running turn, and subagent rows.
+- **Mobile** shows the chat and has no switch. To see the CLI, open the thread's **Terminal** menu in the header and pick **Agent terminal**, listed first while Claude runs.
+
 ## Compact long conversations
 
 - **Auto-compact threshold**: Set **Auto-compact after** (`100000`–`1000000` tokens) in the Claude instance settings to trigger summarization earlier without changing the model's context window.

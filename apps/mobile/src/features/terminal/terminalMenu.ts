@@ -121,6 +121,26 @@ export function buildTerminalMenuSessions(
   return Arr.sort(sessionsById.values(), terminalMenuSessionOrder);
 }
 
+/** The agent's terminal gets its own menu entry, so the session list leaves it out. */
+export function splitProviderTerminalSession(input: {
+  readonly sessions: ReadonlyArray<TerminalMenuSession>;
+  readonly providerTerminalId: string | null;
+}): {
+  readonly providerSession: TerminalMenuSession | null;
+  readonly otherSessions: ReadonlyArray<TerminalMenuSession>;
+} {
+  if (input.providerTerminalId === null) {
+    return { providerSession: null, otherSessions: input.sessions };
+  }
+  return {
+    providerSession:
+      input.sessions.find((session) => session.terminalId === input.providerTerminalId) ?? null,
+    otherSessions: input.sessions.filter(
+      (session) => session.terminalId !== input.providerTerminalId,
+    ),
+  };
+}
+
 /** Returns null when no other live session remains; dismiss the terminal UI. */
 export function previousLiveTerminalId(input: {
   readonly sessions: ReadonlyArray<TerminalMenuSession>;

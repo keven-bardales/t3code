@@ -52,6 +52,8 @@ interface PersistentThreadTerminalDrawerProps {
   closeShortcutLabel: string | undefined;
   keybindings: ResolvedKeybindingsConfig;
   onAddTerminalContext: (selection: TerminalContextSelection) => void;
+  /** Shown in the thread's main column instead, so the drawer never attaches it a second time. */
+  providerTerminalId: string | null;
 }
 
 export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDrawer({
@@ -66,6 +68,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
   closeShortcutLabel,
   keybindings,
   onAddTerminalContext,
+  providerTerminalId,
 }: PersistentThreadTerminalDrawerProps) {
   const messages = useMessages();
   const canOperateTerminal = useEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope);
@@ -91,6 +94,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
   const panelTerminalIds = new Set(
     panelSurfaces.flatMap((surface) => (surface.kind === "terminal" ? surface.terminalIds : [])),
   );
+  if (providerTerminalId !== null) panelTerminalIds.add(providerTerminalId);
   const drawerTerminalSessions =
     knownTerminalSessions?.filter((session) => !panelTerminalIds.has(session.target.terminalId)) ??
     [];
@@ -259,6 +263,7 @@ export interface PersistentThreadTerminalPanelProps {
   splitVerticalShortcutLabel?: string | undefined;
   newShortcutLabel?: string | undefined;
   closeShortcutLabel?: string | undefined;
+  actionsHidden?: boolean;
 }
 
 export const PersistentThreadTerminalPanel = memo(function PersistentThreadTerminalPanel({
@@ -277,6 +282,7 @@ export const PersistentThreadTerminalPanel = memo(function PersistentThreadTermi
   splitVerticalShortcutLabel,
   newShortcutLabel,
   closeShortcutLabel,
+  actionsHidden,
 }: PersistentThreadTerminalPanelProps) {
   const messages = useMessages();
   const serverThread = useQuietThreadShell(threadRef);
@@ -341,6 +347,7 @@ export const PersistentThreadTerminalPanel = memo(function PersistentThreadTermi
   return (
     <ThreadTerminalDrawer
       mode="panel"
+      {...(actionsHidden ? { actionsHidden } : {})}
       visible={visible}
       threadRef={threadRef}
       threadId={threadRef.threadId}
@@ -372,6 +379,47 @@ export const PersistentThreadTerminalPanel = memo(function PersistentThreadTermi
       terminalLabelsById={terminalLabelsById}
       terminalLaunchLocationsById={terminalLaunchLocationsById}
       keybindings={keybindings}
+    />
+  );
+});
+
+interface ProviderThreadTerminalViewProps {
+  threadRef: ScopedThreadRef;
+  terminalId: string;
+  keybindings: ResolvedKeybindingsConfig;
+  onAddTerminalContext: (selection: TerminalContextSelection) => void;
+}
+
+/** The provider's interactive terminal in the thread's main column, the `Terminal` side of the view toggle. */
+export const ProviderThreadTerminalView = memo(function ProviderThreadTerminalView({
+  threadRef,
+  terminalId,
+  keybindings,
+  onAddTerminalContext,
+}: ProviderThreadTerminalViewProps) {
+  const setMainView = useTerminalUiStateStore((state) => state.setMainView);
+  const showChat = () => setMainView(threadRef, "chat");
+  const ignore = () => undefined;
+  return (
+    <PersistentThreadTerminalPanel
+      visible
+      threadRef={threadRef}
+      surface={{
+        id: `terminal:${terminalId}`,
+        kind: "terminal",
+        resourceId: terminalId,
+        terminalIds: [terminalId],
+        activeTerminalId: terminalId,
+      }}
+      launchContext={null}
+      keybindings={keybindings}
+      onAddTerminalContext={onAddTerminalContext}
+      onSplitTerminal={ignore}
+      onSplitTerminalVertical={ignore}
+      onNewTerminal={ignore}
+      onActiveTerminalChange={ignore}
+      onCloseTerminal={showChat}
+      actionsHidden
     />
   );
 });

@@ -10,7 +10,10 @@ import {
   type ThreadTerminalGroup,
 } from "./types";
 
+export type ThreadMainView = "chat" | "terminal";
+
 interface ThreadTerminalUiState {
+  mainView: ThreadMainView;
   terminalOpen: boolean;
   terminalHeight: number;
   terminalIds: string[];
@@ -163,6 +166,7 @@ function threadTerminalUiStateEqual(
   right: ThreadTerminalUiState,
 ): boolean {
   return (
+    left.mainView === right.mainView &&
     left.terminalOpen === right.terminalOpen &&
     left.terminalHeight === right.terminalHeight &&
     left.activeTerminalId === right.activeTerminalId &&
@@ -173,6 +177,7 @@ function threadTerminalUiStateEqual(
 }
 
 const DEFAULT_THREAD_TERMINAL_UI_STATE: ThreadTerminalUiState = Object.freeze({
+  mainView: "chat",
   terminalOpen: false,
   terminalHeight: DEFAULT_THREAD_TERMINAL_HEIGHT,
   terminalIds: [],
@@ -208,6 +213,7 @@ function normalizeThreadTerminalUiState(state: ThreadTerminalUiState): ThreadTer
     terminalGroups.find((group) => group.terminalIds.includes(activeTerminalId))?.id ?? null;
 
   const normalized: ThreadTerminalUiState = {
+    mainView: state.mainView === "terminal" ? "terminal" : "chat",
     terminalOpen: state.terminalOpen,
     terminalHeight:
       Number.isFinite(state.terminalHeight) && state.terminalHeight > 0
@@ -348,6 +354,15 @@ function setThreadTerminalOpen(state: ThreadTerminalUiState, open: boolean): Thr
   return { ...normalized, terminalOpen: open };
 }
 
+function setThreadMainView(
+  state: ThreadTerminalUiState,
+  mainView: ThreadMainView,
+): ThreadTerminalUiState {
+  const normalized = normalizeThreadTerminalUiState(state);
+  if (normalized.mainView === mainView) return normalized;
+  return { ...normalized, mainView };
+}
+
 function setThreadTerminalHeight(
   state: ThreadTerminalUiState,
   height: number,
@@ -409,7 +424,7 @@ function closeThreadTerminal(
 
   const remainingTerminalIds = normalized.terminalIds.filter((id) => id !== terminalId);
   if (remainingTerminalIds.length === 0) {
-    return createDefaultThreadTerminalUiState();
+    return { ...createDefaultThreadTerminalUiState(), mainView: normalized.mainView };
   }
 
   const closedTerminalIndex = normalized.terminalIds.indexOf(terminalId);
@@ -440,6 +455,7 @@ function closeThreadTerminal(
     fallbackGroupId(nextActiveTerminalId);
 
   return normalizeThreadTerminalUiState({
+    mainView: normalized.mainView,
     terminalOpen: normalized.terminalOpen,
     terminalHeight: normalized.terminalHeight,
     terminalIds: remainingTerminalIds,
@@ -588,6 +604,7 @@ interface TerminalUiStateStoreState {
   serverObservationsByThreadKey: Record<string, TerminalServerObservation>;
   terminalUiStateByThreadKey: Record<string, ThreadTerminalUiState>;
   suppressedTerminalIdsByThreadKey: Record<string, string[]>;
+  setMainView: (threadRef: ScopedThreadRef, mainView: ThreadMainView) => void;
   setTerminalOpen: (threadRef: ScopedThreadRef, open: boolean) => void;
   setTerminalHeight: (threadRef: ScopedThreadRef, height: number) => void;
   splitTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
@@ -705,6 +722,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
               : undefined,
           );
         },
+        setMainView: (threadRef, mainView) =>
+          updateTerminal(threadRef, (state) => setThreadMainView(state, mainView)),
         setTerminalHeight: (threadRef, height) =>
           updateTerminal(threadRef, (state) => setThreadTerminalHeight(state, height)),
         splitTerminal: (threadRef, terminalId) =>

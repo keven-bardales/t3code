@@ -13067,5 +13067,13 @@
   "0d50b5bfe7151ece": "Não foi possível baixar o arquivo",
   "eb1fd384ad5919dd": "Nota interna",
   "b45f0b467e9406d0": "Responder ao cliente",
-  "d454bfdeea6f1129": "Abrir pré-visualização"
+  "d454bfdeea6f1129": "Abrir pré-visualização",
+  "e8849258f79ed34d": "{provider} está esperando por você no terminal",
+  "42b926e0785607db": "Visualização da conversa",
+  "e39e3cb44c2389ab": "Chat",
+  "e991ca8de9b3c2fb": "Terminal",
+  "4739ba0e76d1e30a": "Modo de inicialização",
+  "edd811d9b421121a": "Terminal executa a CLI do claude que você usa em um terminal; o chat é atualizado a cada bloco de mensagem.",
+  "0716b3889180e8fe": "Agent SDK",
+  "8df12b7d639f419b": "Terminal interativo"
 }

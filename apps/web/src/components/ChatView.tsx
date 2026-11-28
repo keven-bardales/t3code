@@ -95,6 +95,7 @@ import {
   canResumeThread,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
+  deriveProviderInteractiveTerminal,
   deriveReportedModelSelection,
   deriveResumableRunId,
   formatModelSelectionEffort,
@@ -407,6 +408,7 @@ import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { observeResize } from "~/lib/observeResize";
 import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
 import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
+import { ProviderThreadTerminalView } from "./PersistentThreadTerminals";
 import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
@@ -898,6 +900,8 @@ export default function ChatView(props: ChatViewProps) {
     serverProjection === null ? null : deriveRunlessWorkStartedAt(serverProjection);
   const providerSubagentStatus =
     serverProjection === null ? null : deriveProviderSubagentStatus(serverProjection);
+  const providerTerminal = deriveProviderInteractiveTerminal(serverProjection);
+  const providerTerminalShown = providerTerminal !== null && terminalUiState.mainView === "terminal";
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";
@@ -3629,11 +3633,24 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              providerTerminal={providerTerminal}
             />
           </header>
         )}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1">
+        {providerTerminal !== null && providerTerminalShown && activeThreadRef ? (
+          <div className="relative flex min-h-0 min-w-0 flex-1">
+            <ProviderThreadTerminalView
+              threadRef={activeThreadRef}
+              terminalId={providerTerminal.terminalId}
+              keybindings={keybindings}
+              onAddTerminalContext={addTerminalContextToDraftStable}
+            />
+          </div>
+        ) : null}
+        <div
+          className={cn("relative flex min-h-0 min-w-0 flex-1", providerTerminalShown && "hidden")}
+        >
           <ThreadFindCanvas
             findOptions={{
               skills: timelineSkills,
@@ -4251,6 +4268,7 @@ export default function ChatView(props: ChatViewProps) {
             closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
             keybindings={keybindings}
             onAddTerminalContext={addTerminalContextToDraftStable}
+            activeProviderTerminalId={providerTerminal?.terminalId ?? null}
           />
         )}
       </div>

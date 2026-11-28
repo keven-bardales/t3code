@@ -22,9 +22,10 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 }));
 
 import { render, stubGlobal } from "../../../test/render";
+import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../../terminalUiStateStore";
 import { ChatHeader } from "./ChatHeader";
 
-function header(title: string) {
+function header(title: string, providerTerminal: { terminalId: string } | null = null) {
   return (
     <>
       <ChatHeader
@@ -37,6 +38,7 @@ function header(title: string) {
         onOpenThread={() => {}}
         rightPanelOpen={false}
         onNewThreadInProject={() => {}}
+        providerTerminal={providerTerminal}
       />
       <div tabIndex={0}>Outside rename</div>
     </>
@@ -102,4 +104,32 @@ it("keeps the Escape that cancels a rename from also reaching window shortcuts",
   await expect.element(input).not.toBeInTheDocument();
   expect(persisted.title).toBe("New thread");
   expect(windowEscapes).toEqual([true]);
+});
+
+it("swaps the main column between chat and the provider terminal only when one exists", async () => {
+  const threadRef = {
+    environmentId: EnvironmentId.make("environment"),
+    threadId: ThreadId.make("thread"),
+  };
+  const mainView = () =>
+    selectThreadTerminalUiState(
+      useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+      threadRef,
+    ).mainView;
+  await using screen = await render(header("New thread"));
+  await expect.element(screen.getByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+  expect(mainView()).toBe("chat");
+
+  await screen.rerender(header("New thread", { terminalId: "provider-claude" }));
+  await screen.getByRole("button", { name: "Terminal" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Terminal" }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(mainView()).toBe("terminal");
+
+  await screen.getByRole("button", { name: "Chat" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Chat" }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(mainView()).toBe("chat");
 });

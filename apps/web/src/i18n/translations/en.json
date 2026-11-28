@@ -13075,5 +13075,13 @@
   "0d50b5bfe7151ece": "Could not download file",
   "eb1fd384ad5919dd": "Internal note",
   "b45f0b467e9406d0": "Reply to customer",
-  "d454bfdeea6f1129": "Open preview"
+  "d454bfdeea6f1129": "Open preview",
+  "e8849258f79ed34d": "{provider} is waiting for you in the terminal",
+  "42b926e0785607db": "Thread view",
+  "e39e3cb44c2389ab": "Chat",
+  "e991ca8de9b3c2fb": "Terminal",
+  "4739ba0e76d1e30a": "Launch mode",
+  "edd811d9b421121a": "Terminal runs the claude CLI you use in a terminal; chat updates per message block.",
+  "0716b3889180e8fe": "Agent SDK",
+  "8df12b7d639f419b": "Interactive terminal"
 }

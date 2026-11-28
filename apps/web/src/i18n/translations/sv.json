@@ -13074,5 +13074,13 @@
   "0d50b5bfe7151ece": "Det gick inte att ladda ned filen",
   "eb1fd384ad5919dd": "Intern anteckning",
   "b45f0b467e9406d0": "Svara kunden",
-  "d454bfdeea6f1129": "Öppna förhandsvisning"
+  "d454bfdeea6f1129": "Öppna förhandsvisning",
+  "e8849258f79ed34d": "{provider} väntar på dig i terminalen",
+  "42b926e0785607db": "Trådvy",
+  "e39e3cb44c2389ab": "Chatt",
+  "e991ca8de9b3c2fb": "Terminal",
+  "4739ba0e76d1e30a": "Startläge",
+  "edd811d9b421121a": "Terminal kör claude-CLI:t du använder i en terminal; chatten uppdateras per meddelandeblock.",
+  "0716b3889180e8fe": "Agent SDK",
+  "8df12b7d639f419b": "Interaktiv terminal"
 }

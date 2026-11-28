@@ -1307,6 +1307,8 @@ function TerminalSessionViewport({
 
 interface ThreadTerminalDrawerProps {
   mode?: "drawer" | "panel";
+  /** Hides split, new and close: the terminal belongs to the provider, not to the user. */
+  actionsHidden?: boolean;
   threadRef: ScopedThreadRef;
   threadId: ThreadId;
   cwd: string;
@@ -1596,6 +1598,7 @@ export default function ThreadTerminalDrawer({
   keybindings,
   terminalLabelsById,
   terminalLaunchLocationsById,
+  actionsHidden = false,
 }: ThreadTerminalDrawerProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -1940,7 +1943,7 @@ export default function ThreadTerminalDrawer({
     >
       {resizeHandle}
 
-      {!hasTerminalSidebar && (
+      {!hasTerminalSidebar && !actionsHidden && (
         <div className="pointer-events-none absolute right-2 top-2 z-20">
           <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">
             <TerminalActionButton

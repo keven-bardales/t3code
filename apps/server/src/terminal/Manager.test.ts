@@ -3901,6 +3901,26 @@ it.layer(
       }),
   );
 
+  it.effect(
+    "provider terminal: refuses a client shell under a provider id before the program starts",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+
+        const error = yield* manager
+          .open(openInput({ terminalId: PROVIDER_TERMINAL_ID }))
+          .pipe(Effect.flip);
+
+        expect(error).toMatchObject({
+          _tag: "TerminalProviderOwnedError",
+          terminalId: PROVIDER_TERMINAL_ID,
+        });
+        expect(ptyAdapter.spawnInputs).toHaveLength(0);
+        yield* manager.openProgram(programInput());
+        expect(ptyAdapter.spawnInputs[0]?.shell).toBe("/opt/claude/bin/claude");
+      }),
+  );
+
   it.effect("provider terminal: idle and settle cleanup leave provider terminals running", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager(5, {

@@ -129,6 +129,11 @@ const QUIET_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 30;
 const STEADY_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 5;
 const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
 const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 128;
+/** Ids that only `openProgram` may create; clients can view them once a provider starts one. */
+const PROVIDER_TERMINAL_ID_PREFIX = "provider-";
+const isProviderTerminalId = (terminalId: string) =>
+  terminalId.startsWith(PROVIDER_TERMINAL_ID_PREFIX);
+
 const DEFAULT_OPEN_COLS = 120;
 const DEFAULT_OPEN_ROWS = 30;
 // The tmux/screen/Zellij keys name the multiplexer pane that launched the server,
@@ -3516,6 +3521,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const sessionKey = toSessionKey(requestedInput.threadId, terminalId);
     const input = withSharedGrid(sessionKey, requestedInput);
     const existing = yield* getSession(input.threadId, terminalId);
+    // A client shell under a provider id would be taken over when the provider program starts.
+    if (Option.isNone(existing) && isProviderTerminalId(terminalId)) {
+      return yield* new TerminalProviderOwnedError({ threadId: input.threadId, terminalId });
+    }
     if (Option.isNone(existing)) {
       yield* flushPersist(input.threadId, terminalId);
       const inherited = yield* readHistory(input.threadId, terminalId);

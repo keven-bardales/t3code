@@ -1708,7 +1708,10 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         instanceId: options.instanceId,
         driver: CLAUDE_PROVIDER,
         providerSessionId: input.providerSessionId,
-        providerSession: session,
+        // Turn start republishes this record, so it must carry the startup dialog and terminal.
+        get providerSession() {
+          return session;
+        },
         canResumeAfterRestart: true,
         backgroundTasksEndWithProcess: true,
         events: Stream.fromQueue(events),

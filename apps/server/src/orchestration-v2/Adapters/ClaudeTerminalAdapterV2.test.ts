@@ -445,6 +445,25 @@ describe("ClaudeTerminalAdapterV2", () => {
       }).pipe(Effect.provide(testLayer)),
   );
 
+  it.effect("republishes the waiting phase and terminal through the runtime's session", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_terminal_prompt", {
+        holdAtLabel: "hook:SessionStart",
+      });
+      yield* session.probe.held;
+      yield* session.until(
+        (event) =>
+          event.type === "provider_session.updated" &&
+          event.providerSession.interactiveTerminal !== undefined,
+      );
+
+      assert.equal(session.runtime.providerSession.startupPhase, "terminal_input");
+      assert.deepEqual(session.runtime.providerSession.interactiveTerminal, {
+        terminalId: "provider-claude",
+      });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("fails the open turn and stops the session when the claude process exits", () =>
     Effect.gen(function* () {
       const session = yield* openScripted("claude_terminal_basic", { holdAtLabel: "hook:Stop" });
@@ -637,7 +656,12 @@ describe("ClaudeTerminalAdapterV2", () => {
   it.effect("announces the provider terminal only once its process has started", () =>
     Effect.gen(function* () {
       const session = yield* openScripted("claude_terminal_basic");
-      assert.isUndefined(session.runtime.providerSession.interactiveTerminal);
+      const launching = yield* session.until((event) => event.type === "provider_session.updated");
+      assert.isUndefined(
+        launching.type === "provider_session.updated"
+          ? launching.providerSession.interactiveTerminal
+          : null,
+      );
       const announced = yield* session.until(
         (event) =>
           event.type === "provider_session.updated" &&

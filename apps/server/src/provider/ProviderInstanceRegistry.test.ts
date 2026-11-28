@@ -110,6 +110,7 @@ const makeCodexConfig = (overrides: Partial<CodexSettings>): CodexSettings => ({
 const makeClaudeConfig = (overrides: Partial<ClaudeSettings>): ClaudeSettings => ({
   enabled: false,
   binaryPath: "claude",
+  launchMode: "sdk",
   homePath: "",
   customModels: [],
   launchArgs: "",
@@ -500,6 +501,51 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         installed: true,
         version: "2.1.219",
       });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("builds the terminal adapter only for a Claude instance in terminal launch mode", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const claudeHomePath = yield* fileSystem.makeTempDirectoryScoped();
+      const { ClaudeProviderCapabilitiesV2 } = yield* Effect.promise(
+        () => import("../orchestration-v2/Adapters/ClaudeAdapterV2.ts"),
+      );
+      const ClaudeTerminalRuntime = yield* Effect.promise(
+        () => import("../orchestration-v2/Adapters/ClaudeTerminalRuntime.ts"),
+      );
+      const sdkId = ProviderInstanceId.make("claude_sdk");
+      const terminalId = ProviderInstanceId.make("claude_terminal");
+      const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+        drivers: [ClaudeDriver],
+        configMap: {
+          [sdkId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            config: makeClaudeConfig({ enabled: true, homePath: claudeHomePath }),
+          },
+          [terminalId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            config: {
+              ...makeClaudeConfig({ enabled: true, homePath: claudeHomePath }),
+              launchMode: "terminal",
+            },
+          },
+        },
+      }).pipe(Effect.provide(Layer.mock(ClaudeTerminalRuntime.ClaudeTerminalRuntime)({})));
+      const sdk = yield* registry.getInstance(sdkId);
+      const terminal = yield* registry.getInstance(terminalId);
+
+      expect(yield* sdk!.orchestrationAdapter.getCapabilities()).toEqual(
+        ClaudeProviderCapabilitiesV2,
+      );
+      const terminalCapabilities = yield* terminal!.orchestrationAdapter.getCapabilities();
+      expect(terminalCapabilities.streaming.streamsAssistantText).toBe(false);
+      expect(terminalCapabilities.threads.canRollbackThread).toBe(false);
+      expect(terminal!.continuationIdentity.continuationKey).toBe(
+        sdk!.continuationIdentity.continuationKey,
+      );
     }).pipe(Effect.provide(layerTest)),
   );
 

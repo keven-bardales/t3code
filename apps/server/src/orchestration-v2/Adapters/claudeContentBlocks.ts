@@ -450,7 +450,7 @@ export function summarizeClaudeToolRequest(toolName: string, input: ClaudeNative
     : `${toolName}: ${withoutTrailingHighSurrogate(serialized.slice(0, 397))}...`;
 }
 
-export function outputFromClaudeToolResult(
+function outputFromClaudeToolResult(
   toolResult: ClaudeToolResultContentBlock,
 ): ClaudeToolResultOutput | undefined {
   switch (toolResult.type) {

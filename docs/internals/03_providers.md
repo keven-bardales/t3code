@@ -74,6 +74,9 @@ and permission claims match what the protocol can enforce.
   bypass a provider's sandbox or approval rules.
 - **T3 MCP tools.** Inject the thread's authenticated MCP server so agents can reach T3 tools, and
   keep turns working if that server is unreachable.
+- **Provider-owned terminals.** A provider that runs its CLI in a thread terminal (Claude terminal
+  mode) owns that PTY: clients can view and type into it but never close or restart it. Only the
+  adapter (`closeProgram`) or thread cleanup ends it, so idle and settle cleanup skip it.
 
 ## Model manifest
 

@@ -17,6 +17,19 @@ Add a second Claude instance in **Settings → Providers** (or **Add Claude acco
 - Put API keys and endpoint overrides in **Environment variables** (not **Launch arguments**).
 - Paths in `--settings` and `--append-system-prompt-file` expand `~` to the server's home directory; other relative paths resolve from the thread's workspace.
 
+## Terminal launch mode
+
+Terminal mode runs the same interactive `claude` CLI you use in a terminal instead of the Agent SDK. Your CLAUDE.md, settings, skills, and plugins load exactly as they do there, and token use matches a terminal session.
+
+To turn it on, add a Claude instance in **Settings → Providers** and set **Launch mode** to **Interactive terminal**. Threads on that instance get a **Chat | Terminal** switch in the header. Both views drive the same `claude` process, so you can type in either one.
+
+- **Chat updates per message block.** Each reply, thought, or tool call appears once Claude finishes it. The **Terminal** view shows output as it is written.
+- **Folder trust.** The first time Claude runs in a folder, it asks in the terminal whether to trust it, and the thread says Claude is waiting for you there. Switch to **Terminal** and answer.
+- **Approvals** appear in chat as usual; you can also answer them in the terminal.
+- **Prompts typed in the terminal** show up in chat as a new run.
+- **Not available in this mode:** rollback, forks, steering a running turn, and subagent rows.
+- **Mobile** shows the chat and has no switch; open the thread's terminal to see the CLI.
+
 ## Compact long conversations
 
 - **Auto-compact threshold**: Set **Auto-compact after** (`100000`–`1000000` tokens) in the Claude instance settings to trigger summarization earlier without changing the model's context window.

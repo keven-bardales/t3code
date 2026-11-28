@@ -6,6 +6,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpIncomingMessage, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
@@ -17,21 +18,27 @@ import { CLAUDE_HOOK_TOKEN_ENV } from "../../cli/claudeHookBridge.ts";
 const CLAUDE_HOOK_ROUTE = "/api/provider-hooks/claude";
 export { CLAUDE_HOOK_TOKEN_ENV };
 
-// PostToolUse carries the whole tool response, which outgrows the 1 MiB API default.
+// PreToolUse and PermissionRequest carry the tool input, which outgrows the 1 MiB API default.
 const CLAUDE_HOOK_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 const HTTP_HOOK_EVENTS = [
   "UserPromptSubmit",
   "PreToolUse",
-  "PostToolUse",
-  "PostToolUseFailure",
   "Stop",
   "StopFailure",
   "Notification",
   "PermissionRequest",
 ] as const;
 
-const KNOWN_HOOK_EVENTS: ReadonlySet<string> = new Set(["SessionStart", ...HTTP_HOOK_EVENTS]);
+/** Hooks that only wake the transcript tail; their URL names the event and the body goes unread. */
+const WAKE_HOOK_EVENTS: ReadonlySet<string> = new Set(["PostToolUse", "PostToolUseFailure"]);
+const WAKE_QUERY_PARAM = "wake";
+
+const KNOWN_HOOK_EVENTS: ReadonlySet<string> = new Set([
+  "SessionStart",
+  ...HTTP_HOOK_EVENTS,
+  ...WAKE_HOOK_EVENTS,
+]);
 
 /**
  * One hook the CLI posted. `PermissionRequest` carries a `requestId` to answer with `respond`;
@@ -44,8 +51,21 @@ export interface ClaudeHookEvent {
 }
 
 export type ClaudePermissionDecision =
-  | { readonly behavior: "allow" }
-  | { readonly behavior: "deny"; readonly message?: string };
+  | {
+      readonly behavior: "allow";
+      /** Permission update entries, the same shape as the hook's `permission_suggestions`. */
+      readonly updatedPermissions?: ReadonlyArray<Record<string, unknown>>;
+    }
+  | { readonly behavior: "deny"; readonly message?: string; readonly interrupt?: boolean };
+
+export class ClaudeHookEndpointUnavailableError extends Schema.TaggedError<ClaudeHookEndpointUnavailableError>()(
+  "ClaudeHookEndpointUnavailableError",
+  { address: Schema.String },
+) {
+  override get message(): string {
+    return `Claude terminal mode needs the server on a TCP port; it listens on ${this.address}.`;
+  }
+}
 
 export interface ClaudeHookSession {
   readonly token: string;
@@ -64,7 +84,9 @@ export class ClaudeTerminalHooks extends Context.Service<
   ClaudeTerminalHooks,
   {
     /** Issues a bearer token for one `claude` process; it stops working when the scope closes. */
-    readonly issue: (sessionKey: string) => Effect.Effect<ClaudeHookSession, never, Scope.Scope>;
+    readonly issue: (
+      sessionKey: string,
+    ) => Effect.Effect<ClaudeHookSession, ClaudeHookEndpointUnavailableError, Scope.Scope>;
     readonly deliver: (
       token: string,
       payload: unknown,
@@ -89,7 +111,12 @@ const permissionReply = (decision: ClaudePermissionDecision) => ({
     hookEventName: "PermissionRequest",
     decision:
       decision.behavior === "allow"
-        ? { behavior: "allow" }
+        ? {
+            behavior: "allow",
+            ...(decision.updatedPermissions === undefined
+              ? {}
+              : { updatedPermissions: decision.updatedPermissions }),
+          }
         : {
             behavior: "deny",
             ...(decision.message === undefined ? {} : { message: decision.message }),
@@ -97,17 +124,56 @@ const permissionReply = (decision: ClaudePermissionDecision) => ({
   },
 });
 
-const quoteCommandPart = (value: string) => `"${value.replaceAll("\\", "/")}"`;
+const quotePowerShell = (value: string) => `'${value.replaceAll("'", "''")}'`;
+const quotePosix = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+/** How the CLI runs the SessionStart bridge: a POSIX shell, or PowerShell on Windows. */
+export interface ClaudeSessionStartBridge {
+  readonly command: ReadonlyArray<string>;
+  readonly platform: NodeJS.Platform;
+}
+
+// The desktop runs this executable as Electron; Claude's own env must not carry the flag. On
+// Windows the CLI picks Git Bash or PowerShell by what is installed, so the hook names PowerShell.
+const sessionStartHook = (bridge: ClaudeSessionStartBridge, endpoint: string) => {
+  const argv = [...bridge.command, endpoint, "SessionStart"];
+  return bridge.platform === "win32"
+    ? {
+        type: "command",
+        shell: "powershell",
+        command: `$env:ELECTRON_RUN_AS_NODE='1'; & ${argv.map(quotePowerShell).join(" ")}`,
+        timeout: 10,
+      }
+    : {
+        type: "command",
+        command: `ELECTRON_RUN_AS_NODE=1 ${argv.map(quotePosix).join(" ")}`,
+        timeout: 10,
+      };
+};
 
 /** `--settings` hooks: HTTP for everything the CLI posts, a command bridge for SessionStart. */
 export const buildClaudeHookSettings = (
   endpoint: string,
-  sessionStart?: { readonly command: ReadonlyArray<string> },
+  sessionStart?: ClaudeSessionStartBridge,
 ) => {
   const hooks: Record<
     string,
     Array<{ readonly hooks: ReadonlyArray<Record<string, unknown>> }>
   > = {};
+  for (const name of WAKE_HOOK_EVENTS) {
+    hooks[name] = [
+      {
+        hooks: [
+          {
+            type: "http",
+            url: `${endpoint}?${WAKE_QUERY_PARAM}=${name}`,
+            headers: { Authorization: `Bearer $${CLAUDE_HOOK_TOKEN_ENV}` },
+            allowedEnvVars: [CLAUDE_HOOK_TOKEN_ENV],
+          },
+        ],
+      },
+    ];
+  }
   for (const name of HTTP_HOOK_EVENTS) {
     hooks[name] = [
       {
@@ -124,20 +190,7 @@ export const buildClaudeHookSettings = (
     ];
   }
   if (sessionStart !== undefined) {
-    hooks["SessionStart"] = [
-      {
-        hooks: [
-          {
-            type: "command",
-            // The desktop runs this executable as Electron; Claude's own env must not carry the flag.
-            command: `ELECTRON_RUN_AS_NODE=1 ${[...sessionStart.command, endpoint]
-              .map(quoteCommandPart)
-              .join(" ")}`,
-            timeout: 10,
-          },
-        ],
-      },
-    ];
+    hooks["SessionStart"] = [{ hooks: [sessionStartHook(sessionStart, endpoint)] }];
   }
   return { hooks };
 };
@@ -148,9 +201,10 @@ const make = Effect.gen(function* () {
   const httpServer = yield* HttpServer.HttpServer;
   const channels = new Map<string, HookChannel>();
 
-  const endpoint = NetAddress.isInetAddress(httpServer.address)
-    ? `http://${endpointHost(httpServer.address.address)}:${httpServer.address.port}${CLAUDE_HOOK_ROUTE}`
-    : `http://127.0.0.1${CLAUDE_HOOK_ROUTE}`;
+  const address = httpServer.address;
+  const endpoint = NetAddress.isInetAddress(address)
+    ? `http://${endpointHost(address.address)}:${address.port}${CLAUDE_HOOK_ROUTE}`
+    : undefined;
 
   const hashToken = (token: string) =>
     digest
@@ -158,6 +212,11 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map(bytesToHex), Effect.orDie);
 
   const issue = Effect.fn("ClaudeTerminalHooks.issue")(function* (sessionKey: string) {
+    if (endpoint === undefined) {
+      return yield* new ClaudeHookEndpointUnavailableError({
+        address: NetAddress.formatSocketAddress(address),
+      });
+    }
     const token = yield* random
       .randomBytes(32)
       .pipe(Effect.map((bytes) => Buffer.from(bytes).toString("base64url")));
@@ -258,6 +317,12 @@ const handler = Effect.gen(function* () {
   const token = bearerToken(request.headers.authorization);
   if (token === undefined || !(yield* hooks.authorize(token))) {
     return HttpServerResponse.empty({ status: 404 });
+  }
+  const wake = new URL(request.url, "http://hook").searchParams.get(WAKE_QUERY_PARAM);
+  if (wake !== null && WAKE_HOOK_EVENTS.has(wake)) {
+    // PostToolUse carries the whole tool response; the tail only needs to know it happened.
+    yield* hooks.deliver(token, { hook_event_name: wake });
+    return HttpServerResponse.empty({ status: 200 });
   }
   const payload = yield* request.json.pipe(
     Effect.provideService(

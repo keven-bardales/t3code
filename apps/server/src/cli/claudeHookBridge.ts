@@ -30,15 +30,20 @@ const readAll = (input: NodeJS.ReadableStream): Promise<string> =>
     input.on("end", () => resolve(body));
   });
 
-/** Never blocks the CLI: any failure, including a missing token, ends with no output. */
+/**
+ * Never blocks the CLI: any failure, including a missing token, ends with no output. With an event
+ * name after the endpoint it posts only that name and never reads stdin, which PowerShell does not
+ * forward to the programs it runs.
+ */
 export async function runClaudeHookBridge(
   args: ReadonlyArray<string>,
   environment: NodeJS.ProcessEnv = process.env,
   input: NodeJS.ReadableStream = process.stdin,
 ): Promise<void> {
-  const endpoint = args[0];
+  const [endpoint, event] = args;
   const token = environment[CLAUDE_HOOK_TOKEN_ENV];
-  const body = await readAll(input);
+  const body =
+    event === undefined ? await readAll(input) : JSON.stringify({ hook_event_name: event });
   if (!endpoint || !token) return;
   try {
     // @effect-diagnostics-next-line globalFetch:off -- runs before any Effect runtime exists.

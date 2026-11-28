@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServer } from "effect/http";
+import * as NetAddress from "effect/net/NetAddress";
 
 import { claudeHookBridgeCommand } from "../../cli/claudeHookBridge.ts";
 import * as ClaudeTerminalHooks from "./ClaudeTerminalHooks.ts";
@@ -36,20 +37,22 @@ const serveHooks = Effect.gen(function* () {
   );
   const origin = HttpServer.formatAddress(Context.get(services, HttpServer.HttpServer).address);
   const hooks = Context.get(services, ClaudeTerminalHooks.ClaudeTerminalHooks);
-  const post = (body: unknown, authorization?: string) =>
+  const postRaw = (url: string, body: string, authorization?: string) =>
     Effect.promise(async () => {
       // @effect-diagnostics-next-line globalFetchInEffect:off -- posts the way the CLI does, outside Effect.
-      const response = await fetch(`${origin}${ROUTE}`, {
+      const response = await fetch(url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           ...(authorization === undefined ? {} : { authorization }),
         },
-        body: JSON.stringify(body),
+        body,
       });
       return { status: response.status, text: await response.text() };
     });
-  return { hooks, post };
+  const post = (body: unknown, authorization?: string) =>
+    postRaw(`${origin}${ROUTE}`, JSON.stringify(body), authorization);
+  return { hooks, post, postRaw };
 });
 
 const firstEvent = (events: Stream.Stream<ClaudeTerminalHooks.ClaudeHookEvent>) =>
@@ -150,8 +153,6 @@ describe("ClaudeTerminalHooks", () => {
     for (const name of [
       "UserPromptSubmit",
       "PreToolUse",
-      "PostToolUse",
-      "PostToolUseFailure",
       "Stop",
       "StopFailure",
       "Notification",
@@ -171,7 +172,95 @@ describe("ClaudeTerminalHooks", () => {
       );
     }
     assert.equal(settings.hooks["PermissionRequest"]?.[0]?.hooks[0]?.timeout, 600);
+    for (const name of ["PostToolUse", "PostToolUseFailure"]) {
+      assert.deepInclude(settings.hooks[name]?.[0]?.hooks[0], {
+        type: "http",
+        url: `${endpoint}?wake=${name}`,
+        headers: { Authorization: "Bearer $T3_CLAUDE_HOOK_TOKEN" },
+      });
+    }
   });
+
+  it.live("wakes on PostToolUse without reading a body over the size limit", () =>
+    Effect.gen(function* () {
+      const { hooks, postRaw } = yield* serveHooks;
+      const session = yield* hooks.issue("thread-1:provider-session-1");
+      const next = yield* firstEvent(session.events);
+      const body = JSON.stringify({
+        hook_event_name: "PostToolUse",
+        tool_response: "x".repeat(9 * 1024 * 1024),
+      });
+
+      const response = yield* postRaw(
+        `${session.endpoint}?wake=PostToolUse`,
+        body,
+        `Bearer ${session.token}`,
+      );
+
+      assert.equal(response.status, 200);
+      const [event] = yield* Fiber.join(next);
+      assert.deepEqual(event, {
+        name: "PostToolUse",
+        payload: { hook_event_name: "PostToolUse" },
+      });
+    }),
+  );
+
+  it.live("returns the permission updates of an allow decision to the CLI", () =>
+    Effect.gen(function* () {
+      const allow = yield* readClaudeTerminalFixture("claude_terminal_approval");
+      const [allowed] = fixtureHookEvents(allow, "PermissionRequest");
+      const { hooks, post } = yield* serveHooks;
+      const session = yield* hooks.issue("thread-1:provider-session-1");
+      const next = yield* firstEvent(session.events);
+      const response = yield* post(allowed!.event, `Bearer ${session.token}`).pipe(
+        Effect.forkScoped,
+      );
+      const [event] = yield* Fiber.join(next);
+      const updatedPermissions = [
+        {
+          type: "addRules",
+          rules: [{ toolName: "Write" }],
+          behavior: "allow",
+          destination: "session",
+        },
+      ];
+
+      yield* session.respond(event!.requestId!, { behavior: "allow", updatedPermissions });
+
+      assert.deepEqual(JSON.parse((yield* Fiber.join(response)).text), {
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "allow", updatedPermissions },
+        },
+      });
+    }),
+  );
+
+  it.effect("refuses to issue hooks when the server has no TCP port", () =>
+    Effect.gen(function* () {
+      const services = yield* Layer.build(
+        ClaudeTerminalHooks.layer.pipe(
+          Layer.provide(
+            Layer.succeed(
+              HttpServer.HttpServer,
+              HttpServer.make({
+                serve: () => Effect.void,
+                address: NetAddress.unixPathAddress("/run/t3.sock"),
+              }),
+            ),
+          ),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      );
+      const hooks = Context.get(services, ClaudeTerminalHooks.ClaudeTerminalHooks);
+
+      const error = yield* hooks.issue("thread-1:provider-session-1").pipe(Effect.flip);
+
+      assert.equal(error._tag, "ClaudeHookEndpointUnavailableError");
+      assert.include(error.message, "TCP port");
+    }),
+  );
 
   it.live("runs SessionStart through the command bridge without the token in the settings", () =>
     Effect.gen(function* () {
@@ -179,15 +268,64 @@ describe("ClaudeTerminalHooks", () => {
       const session = yield* hooks.issue("thread-1:provider-session-1");
       const settings = ClaudeTerminalHooks.buildClaudeHookSettings(session.endpoint, {
         command: claudeHookBridgeCommand(BRIDGE_LAUNCH),
+        platform: "linux",
       });
       const [hook] = settings.hooks["SessionStart"]?.[0]?.hooks ?? [];
 
       assert.equal(hook?.["type"], "command");
+      assert.notProperty(hook ?? {}, "shell");
       assert.equal(
         hook?.["command"],
-        `ELECTRON_RUN_AS_NODE=1 "${process.execPath.replaceAll("\\", "/")}" "${BIN_ENTRY.replaceAll("\\", "/")}" "__claude-hook-bridge" "${session.endpoint}"`,
+        `ELECTRON_RUN_AS_NODE=1 '${process.execPath}' '${BIN_ENTRY}' '__claude-hook-bridge' '${session.endpoint}' 'SessionStart'`,
       );
       assert.notInclude(JSON.stringify(settings), session.token);
+    }),
+  );
+
+  it("runs the Windows SessionStart bridge in PowerShell with paths that hold spaces", () => {
+    const endpoint = "http://127.0.0.1:3773/api/provider-hooks/claude";
+    const settings = ClaudeTerminalHooks.buildClaudeHookSettings(endpoint, {
+      command: [
+        "C:\\Users\\Keven Bardales\\AppData\\Local\\Programs\\T3 Code\\T3 Code.exe",
+        "C:\\Users\\Keven Bardales\\app's\\bin.mjs",
+        "__claude-hook-bridge",
+      ],
+      platform: "win32",
+    });
+    const [hook] = settings.hooks["SessionStart"]?.[0]?.hooks ?? [];
+
+    assert.equal(hook?.["shell"], "powershell");
+    assert.equal(
+      hook?.["command"],
+      "$env:ELECTRON_RUN_AS_NODE='1'; & 'C:\\Users\\Keven Bardales\\AppData\\Local\\Programs\\T3 Code\\T3 Code.exe' 'C:\\Users\\Keven Bardales\\app''s\\bin.mjs' '__claude-hook-bridge' 'http://127.0.0.1:3773/api/provider-hooks/claude' 'SessionStart'",
+    );
+  });
+
+  it.live("posts only the event name and never waits on stdin when the bridge names it", () =>
+    Effect.gen(function* () {
+      const { hooks } = yield* serveHooks;
+      const session = yield* hooks.issue("thread-1:provider-session-1");
+      const next = yield* firstEvent(session.events);
+
+      const exitCode = yield* Effect.promise(
+        () =>
+          new Promise<number | null>((resolve) => {
+            const [command, ...args] = claudeHookBridgeCommand(BRIDGE_LAUNCH);
+            const child = NodeChildProcess.spawn(
+              command!,
+              [...args, session.endpoint, "SessionStart"],
+              {
+                env: { ...process.env, T3_CLAUDE_HOOK_TOKEN: session.token },
+                stdio: ["pipe", "ignore", "ignore"],
+              },
+            );
+            child.on("exit", resolve);
+          }),
+      );
+
+      assert.equal(exitCode, 0);
+      const [event] = yield* Fiber.join(next);
+      assert.deepEqual(event?.payload, { hook_event_name: "SessionStart" });
     }),
   );
 

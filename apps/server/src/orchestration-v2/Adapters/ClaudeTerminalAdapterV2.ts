@@ -96,6 +96,7 @@ export const CLAUDE_TERMINAL_SUBMIT_WAIT = Duration.seconds(30);
 export const CLAUDE_TERMINAL_INTERRUPT_SUBMIT_WAIT = Duration.seconds(2);
 // The TUI can drop an Enter that arrives in the same read as a paste.
 export const CLAUDE_TERMINAL_SUBMIT_KEY_DELAY = Duration.millis(100);
+export const CLAUDE_TERMINAL_PANEL_CLOSE_DELAY = Duration.millis(400);
 /** How long each Enter waits for UserPromptSubmit before it is pressed again. */
 export const CLAUDE_TERMINAL_SUBMIT_RETRY_WAIT = Duration.seconds(2);
 export const CLAUDE_TERMINAL_SUBMIT_RETRIES = 3;
@@ -1614,7 +1615,9 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
             );
             if (current.panelOpen) {
               current.panelOpen = false;
+              // The TUI tells a lone Esc from an escape sequence only after a pause.
               yield* current.process.write("\x1b");
+              yield* Effect.sleep(CLAUDE_TERMINAL_PANEL_CLOSE_DELAY);
             }
             yield* current.process.write(CLAUDE_TERMINAL_CLEAR_INPUT);
             yield* current.process.write(pasted);

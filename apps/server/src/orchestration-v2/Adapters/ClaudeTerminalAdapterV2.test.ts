@@ -1137,7 +1137,10 @@ describe("ClaudeTerminalAdapterV2", () => {
         ),
       );
 
-      yield* session.startTurn("/greet");
+      const greetStart = yield* session.startTurn("/greet").pipe(Effect.forkScoped);
+      yield* settle;
+      yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_PANEL_CLOSE_DELAY);
+      yield* Fiber.join(greetStart);
       const greet = yield* session.until(isTerminal);
       assert.equal(greet.type === "turn.terminal" ? greet.status : null, "completed");
       assert.isTrue(replies().some((text) => text.startsWith("Reply to:")));

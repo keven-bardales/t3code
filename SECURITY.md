@@ -108,6 +108,15 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
   a request starts a different task, runs without a signature the task
   requires, or has its values treated as anything but untrusted data. Tokens in
   or around the request remain covered by 6.
+- In Claude terminal launch mode, the session's hook token is in the
+  environment of the `claude` process, so commands Claude runs in that session
+  can read it and post forged hook events for that session: mark a prompt as
+  submitted, mark tools or turns as started or finished, or raise a permission
+  request, which the user still has to answer in T3 Code. The token is random
+  per session, stored server-side only as a SHA-256 hash, revoked when the
+  session ends, and gives no access to other sessions, threads, or the
+  environment API. It is a finding when the token reaches another session or
+  route, outlives its session, or can answer a permission request.
 - The machine owner's own configuration. Whoever sets a provider's launch
   arguments, an environment variable, a binary path, or the endpoint or file T3
   Code points at already holds the OS account, so a value weakening their own

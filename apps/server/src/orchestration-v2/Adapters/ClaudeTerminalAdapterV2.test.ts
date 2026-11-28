@@ -1172,6 +1172,30 @@ describe("ClaudeTerminalAdapterV2", () => {
     }).pipe(Effect.provide(testLayer)),
   );
 
+  it.effect("keeps each turn's notification row when a later turn shows the same command", () =>
+    Effect.gen(function* () {
+      const session = yield* openScripted("claude_terminal_local_command");
+      yield* session.startTurn("/context");
+      yield* session.until(isTerminal);
+
+      for (let run = 0; run < 2; run++) {
+        const start = yield* session.startTurn("/status").pipe(Effect.forkScoped);
+        yield* settle;
+        yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_PANEL_CLOSE_DELAY);
+        yield* Fiber.join(start);
+        yield* settle;
+        yield* TestClock.adjust(ClaudeTerminalAdapterV2.CLAUDE_TERMINAL_COMMAND_WAIT);
+        yield* session.until(isTerminal);
+      }
+
+      const shown = turnItems(session.seen).filter(
+        (item) => item.type === "notification" && item.summary.includes("/status"),
+      );
+      assert.equal(new Set(shown.map((item) => item.id)).size, 2);
+      assert.equal(new Set(shown.map((item) => item.providerTurnId)).size, 2);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("waits in the terminal when the CLI shows a dialog it could not foresee", () =>
     Effect.gen(function* () {
       const session = yield* openScripted("claude_terminal_basic", {

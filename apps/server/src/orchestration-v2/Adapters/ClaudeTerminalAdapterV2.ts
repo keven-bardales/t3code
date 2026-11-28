@@ -975,7 +975,7 @@ export const makeClaudeTerminalAdapterV2 = Effect.fn("makeClaudeTerminalAdapterV
         if (summary.length === 0) return;
         const time = yield* DateTime.now;
         turn.notifications += 1;
-        const key = `notification:${turn.notifications}`;
+        const key = `notification:${turn.providerTurn.id}:${turn.notifications}`;
         yield* emit({
           type: "turn_item.updated",
           driver: CLAUDE_PROVIDER,

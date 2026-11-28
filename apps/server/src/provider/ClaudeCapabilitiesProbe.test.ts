@@ -115,3 +115,27 @@ it.effect("keeps the probe subprocess alive while gateway model discovery can fi
     assert.equal(abortSignal?.aborted, true);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect("offers the CLI's interactive commands only to a terminal-mode instance", () =>
+  Effect.gen(function* () {
+    const commandsFor = (launchMode: "sdk" | "terminal") =>
+      decodeClaudeSettings({ launchMode }).pipe(
+        Effect.flatMap((settings) =>
+          probeClaudeWorkspaceSnapshot(
+            settings,
+            { skills: [], slashCommands: [] } as unknown as ServerProvider,
+            "/nonexistent/t3-deleted-worktree",
+            { HOME: "/nonexistent/t3-home" },
+          ),
+        ),
+        Effect.map((snapshot) => snapshot.slashCommands.map((command) => command.name)),
+      );
+
+    const terminal = yield* commandsFor("terminal");
+    for (const name of ["status", "context", "usage", "mcp", "compact"]) {
+      assert.include(terminal, name);
+    }
+    assert.strictEqual(new Set(terminal).size, terminal.length);
+    assert.deepEqual(yield* commandsFor("sdk"), ["compact"]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

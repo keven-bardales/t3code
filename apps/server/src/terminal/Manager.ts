@@ -4473,14 +4473,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return session;
   });
 
+  // Provider startup already holds the worktree's lease, which is not reentrant.
   const openProgram: TerminalManager["Service"]["openProgram"] = (input) =>
     withThreadLock(
       input.threadId,
-      withWorkspaceLease(
-        path.resolve(input.worktreePath ?? input.cwd),
-        openProgramLocked(input).pipe(
-          Effect.map((session) => ({ snapshot: snapshot(session), pid: session.pid })),
-        ),
+      openProgramLocked(input).pipe(
+        Effect.map((session) => ({ snapshot: snapshot(session), pid: session.pid })),
       ),
     );
 

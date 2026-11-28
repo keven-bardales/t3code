@@ -3828,6 +3828,22 @@ it.layer(
   );
 
   it.effect(
+    "provider terminal: openProgram starts while provider startup holds the worktree lease",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const worktree = process.cwd();
+        const opened = yield* withWorkspaceLease(
+          worktree,
+          manager.openProgram(programInput({ cwd: worktree, worktreePath: worktree })),
+        ).pipe(Effect.timeoutOption(Duration.seconds(2)));
+
+        expect(Option.isSome(opened)).toBe(true);
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+      }),
+  );
+
+  it.effect(
     "provider terminal: refuses a client close of a provider terminal and keeps the process alive",
     () =>
       Effect.gen(function* () {

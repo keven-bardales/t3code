@@ -13075,5 +13075,6 @@
   "4739ba0e76d1e30a": "Startmodus",
   "edd811d9b421121a": "Terminal führt die claude-CLI aus, die du im Terminal verwendest; der Chat aktualisiert sich pro Nachrichtenblock.",
   "0716b3889180e8fe": "Agent SDK",
-  "8df12b7d639f419b": "Interaktives Terminal"
+  "8df12b7d639f419b": "Interaktives Terminal",
+  "0102712fce36a39a": "Terminal öffnen"
 }

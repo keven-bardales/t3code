@@ -157,7 +157,7 @@ describe("thread execution presentation", () => {
     expect(deriveProviderExtensionStatuses(null)).toEqual([]);
   });
 
-  it("offers the interactive terminal only from the selected provider's live session", () => {
+  it("offers the interactive terminal of the selected provider's latest session until it stops", () => {
     const instanceId = v2Projection.thread.modelSelection.instanceId;
     const providerThreadId = ProviderThreadId.make("terminal-thread");
     const sessionId = ProviderSessionId.make("terminal-session");
@@ -191,12 +191,27 @@ describe("thread execution presentation", () => {
         ],
       }),
     ).toBeNull();
+    // A relaunch starts a new session before the provider thread points at it.
+    const relaunching = {
+      ...live,
+      id: ProviderSessionId.make("relaunching"),
+      status: "starting" as const,
+      startupPhase: "terminal_input",
+    };
     expect(
       deriveProviderInteractiveTerminal({
         ...projection,
-        providerSessions: [{ ...live, id: ProviderSessionId.make("unrelated") }],
+        providerSessions: [{ ...live, status: "stopped" as const }, relaunching],
       }),
-    ).toBeNull();
+    ).toEqual(interactiveTerminal);
+    expect(
+      deriveProviderInteractiveTerminal({
+        ...projection,
+        thread: { ...projection.thread, activeProviderThreadId: null },
+        providerThreads: [],
+        providerSessions: [{ ...relaunching, status: "error" as const }],
+      }),
+    ).toEqual(interactiveTerminal);
     expect(
       deriveProviderInteractiveTerminal({
         ...projection,

@@ -903,6 +903,12 @@ export default function ChatView(props: ChatViewProps) {
   const providerTerminal = deriveProviderInteractiveTerminal(serverProjection);
   const providerTerminalShown =
     providerTerminal !== null && terminalUiState.mainView === "terminal";
+  const providerTerminalAwaitsAnswer =
+    providerTerminal !== null &&
+    !providerTerminalShown &&
+    serverProjection !== null &&
+    pendingProviderStartup(serverProjection, serverProjection.thread.modelSelection.instanceId)
+      ?.phase === "terminal_input";
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";
@@ -1753,6 +1759,10 @@ export default function ChatView(props: ChatViewProps) {
     followUpSent: timelineMessages.filter((message) => message.role === "user").length > 1,
   });
   const onCancelWorktreeSetupStable = useStableCallback(() => void cancelWorktreeSetup());
+  const setTerminalMainView = useTerminalUiStateStore((state) => state.setMainView);
+  const showProviderTerminalStable = useStableCallback(() => {
+    if (activeThreadRef) setTerminalMainView(activeThreadRef, "terminal");
+  });
   const [dockedDraftHeroThreadKey, setDockedDraftHeroThreadKey] = useState<string | null>(null);
   const draftHeroDockRequested =
     activeThreadKey !== null && dockedDraftHeroThreadKey === activeThreadKey;
@@ -3739,6 +3749,9 @@ export default function ChatView(props: ChatViewProps) {
                     providerStartingRun?.providerStartingLabelMsg
                       ? (providerStartingRun.providerStarting ?? null)
                       : null
+                  }
+                  onOpenProviderTerminal={
+                    providerTerminalAwaitsAnswer ? showProviderTerminalStable : null
                   }
                   worktreeSetup={worktreeSetup}
                   onCancelWorktreeSetup={onCancelWorktreeSetupStable}

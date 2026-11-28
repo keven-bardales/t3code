@@ -253,6 +253,7 @@ interface MessagesTimelineProps {
   /** Replaces "Thinking" while the active run's provider has not started a turn. */
   providerStartingLabel?: string | null;
   providerStarting?: NonNullable<ThreadRunSummary["providerStarting"]> | null;
+  onOpenProviderTerminal?: (() => void) | null;
   worktreeSetup?: WorktreeSetupSnapshot | null;
   onCancelWorktreeSetup?: () => void;
   retryableWorkspacePreparationRunIds?: ReadonlySet<RunId>;
@@ -377,6 +378,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   activeTurnStartedAt = null,
   providerStartingLabel = null,
   providerStarting = null,
+  onOpenProviderTerminal = null,
   worktreeSetup = null,
   footer = null,
   onCancelWorktreeSetup,
@@ -1215,6 +1217,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     isPreparingWorktree,
     providerStartingLabel,
     providerStarting,
+    onOpenProviderTerminal: providerStartingLabel === null ? null : onOpenProviderTerminal,
     latestRunId: latestRun?.runId ?? null,
     liveAnswerPreview:
       isWorking && toolCallVisibility === "zen" ? liveAnswerPreview(timelineEntries) : null,

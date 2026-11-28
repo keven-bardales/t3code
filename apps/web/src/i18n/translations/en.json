@@ -13083,5 +13083,6 @@
   "4739ba0e76d1e30a": "Launch mode",
   "edd811d9b421121a": "Terminal runs the claude CLI you use in a terminal; chat updates per message block.",
   "0716b3889180e8fe": "Agent SDK",
-  "8df12b7d639f419b": "Interactive terminal"
+  "8df12b7d639f419b": "Interactive terminal",
+  "0102712fce36a39a": "Open terminal"
 }

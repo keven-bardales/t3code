@@ -124,7 +124,11 @@ export function deriveProviderExtensionStatuses(
   return selectedLiveProviderSession(projection)?.extensionStatuses ?? EMPTY_EXTENSION_STATUSES;
 }
 
-/** The interactive terminal of the selected provider's live session, the one a `Terminal` view shows. */
+/**
+ * The interactive terminal of the selected provider's latest session, the one a `Terminal` view
+ * shows. A starting session counts: its startup dialogs are answered there, and a relaunch starts
+ * before the provider thread points at the new session.
+ */
 export function deriveProviderInteractiveTerminal(
   projection: SelectedProviderSessionProjection<
     Pick<
@@ -134,7 +138,22 @@ export function deriveProviderInteractiveTerminal(
   > | null,
 ) {
   if (projection === null) return null;
-  return selectedLiveProviderSession(projection)?.interactiveTerminal ?? null;
+  const instanceId = projection.thread.modelSelection.instanceId;
+  const activeThread = projection.providerThreads.find(
+    (thread) => thread.id === projection.thread.activeProviderThreadId,
+  );
+  if (activeThread !== undefined && activeThread.providerInstanceId !== instanceId) return null;
+  const session = projection.providerSessions.findLast(
+    (candidate) => candidate.providerInstanceId === instanceId,
+  );
+  return session?.status === "stopped" ? null : (session?.interactiveTerminal ?? null);
+}
+
+const PROVIDER_TERMINAL_ID_PREFIX = "provider-";
+
+/** Provider-owned terminals run a provider's CLI; the server refuses to close them. */
+export function isProviderTerminalId(terminalId: string) {
+  return terminalId.startsWith(PROVIDER_TERMINAL_ID_PREFIX);
 }
 
 function latestMatchingRun(
